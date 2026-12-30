@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
 """
-AUTODROME — Audit technique automatisé et fiabilisé des modèles USDZ (v2).
+AUTODROME — Audit technique automatisé et fiabilisé des modèles USDZ (v4).
 
 Analyse les 3 modèles actifs (CC BY 4.0) et les 2 modèles supplémentaires
 compatibles (CC BY 4.0) à l'aide d'OpenUSD (`pxr`) sans jamais modifier les
 fichiers USDZ originaux.
 
-Améliorations v2 :
-  - Vérification explicite de `metersPerUnit` / `upAxis` (défini vs défaut).
-  - Décomposition des transformations monde (translation, échelle, composition).
-  - Comparaison de 3 boîtes englobantes (complète, meshes seuls, hors parasites).
-  - Indices d'orientation (axe longitudinal, roues, feux) sans supposition visuelle.
-  - Détection anti-faux-positifs des pièces automobiles + niveaux de confiance.
-  - Mesures exactes vs estimations (triangles après triangulation, arité des faces).
-  - Audit complet matériaux/textures (maps PBR, 1x1, inutilisées, transparence,
-    émissivité, incohérences de colorSpace/valeurs).
-  - Code de sortie non nul si un modèle ne peut pas être audité.
-
-Modes :
-  - Standard (CI / machine avec `usd-core`) : audit complet OpenUSD + conteneur.
-  - `--container-only` : inspection du conteneur ZIP/USDZ et des textures
-    uniquement (sans inventer les données géométriques ou de hiérarchie).
+Améliorations v3 :
+  1. 4 boîtes englobantes distinctes : pseudo-root, defaultPrim, tous les meshes,
+     meshes hors parasites candidats (+ alerte si des meshes sont hors defaultPrim).
+  2. Déduplication des groupes (Xform/Scope) et de leurs Mesh enfants dans la
+     détection des pièces automobiles + heuristique géométrique optionnelle (roues).
+  3. Orientation multi-indices (axe longitudinal, empattement/voie des roues,
+     symétrie G/D, phares/feux arrière, rotations racine, contradictions).
+  4. Estimation de triangulation clairement distinguée des faces/sommets exacts,
+     avec avertissement sur les n-gons.
+  5. Scan réel des attributs animés (`GetNumTimeSamples` / `GetTimeSamples`).
+  6. Parcours récursif des réseaux de shaders (détection des textures indirectes)
+     et comparaison par chemin complet (détection des collisions de basename).
+  7. Détection multi-critères des objets parasites avec niveau de confiance.
+  8. Décomposition avancée des matrices 4x4 (rotation, échelle non uniforme,
+     échelle négative / déterminant, cisaillement).
+  9. Statut explicite par modèle : `complet`, `partiel`, ou `échoué` (références
+     cassées, textures illisibles, USDZ invalide, couches absentes, erreurs OpenUSD).
 """
 
 from __future__ import annotations
@@ -30,12 +32,13 @@ import datetime as dt
 import io
 import json
 import math
+import posixpath
 import re
 import sys
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 try:
     from PIL import Image
@@ -103,7 +106,6 @@ EXCLUDED_NC_MODELS = [
     "Resources/Models_USDZ_TODO/mclaren_p1_gt_longtail.usdz",
 ]
 
-# Convention cible AUTODROME (documentée, jamais appliquée automatiquement).
 AUTODROME_TARGET_CONVENTION = {
     "root_name": "Vehicle_Root",
     "meters_per_unit": 1.0,
@@ -113,7 +115,6 @@ AUTODROME_TARGET_CONVENTION = {
     "origin": "Centre de l'empattement au niveau du sol (Y = 0)",
 }
 
-# Règles de détection avec motifs d'inclusion ET d'exclusion (anti-faux-positifs).
 PART_RULES: Dict[str, Dict[str, Any]] = {
     "wheels": {
         "label": "Roues (ensemble)",
@@ -237,7 +238,6 @@ PARASITIC_NAME_PATTERNS = [
         r"\bfloor\b",
         r"\bbackdrop\b",
         r"\bstage\b",
-        r"\bgrid\b",
         r"\bcamera\b",
         r"\blight\b",
         r"\benv\b",
@@ -275,27 +275,79 @@ def safe_value(val: Any) -> Any:
     return str(val)
 
 
-def normalize_tex_ref(tex_ref: str) -> str:
-    return tex_ref.replace("\\", "/").lstrip("./")
+def normalize_tex_ref(tex_ref: str, base_dir: str = "") -> str:
+    """Normalise un chemin de texture POSIX sans supprimer de caractères valides d'un nom de fichier."""
+    ref = tex_ref.replace("\\", "/")
+    if base_dir and not ref.startswith("/"):
+        ref = posixpath.join(base_dir.replace("\\", "/"), ref)
+    norm = posixpath.normpath(ref)
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if norm.startswith("/"):
+        norm = norm[1:]
+    return norm
+
+
+def is_descendant_of(child_path: str, parent_path: str) -> bool:
+    if not parent_path or parent_path == "/":
+        return True
+    return child_path == parent_path or child_path.startswith(parent_path.rstrip("/") + "/")
+
+
+def estimate_triangles_from_face_counts(face_counts: Any) -> Dict[str, Any]:
+    """Estime le nombre de triangles en éventail (exact uniquement pour polygones convexes)."""
+    tris = 0
+    quads = 0
+    ngons = 0
+    degenerate = 0
+    est_triangles = 0
+    if face_counts is not None:
+        for c in face_counts:
+            ci = int(c)
+            if ci < 3:
+                degenerate += 1
+            elif ci == 3:
+                tris += 1
+                est_triangles += 1
+            elif ci == 4:
+                quads += 1
+                est_triangles += 2
+            else:
+                ngons += 1
+                est_triangles += ci - 2
+    return {
+        "triangles": tris,
+        "quads": quads,
+        "ngons": ngons,
+        "degenerate_faces": degenerate,
+        "est_triangles_fan": est_triangles,
+        "requires_true_triangulation": ngons > 0,
+    }
 
 
 def inspect_container(usdz_path: Path) -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "file_size_bytes": usdz_path.stat().st_size,
         "file_size_human": fmt_bytes(usdz_path.stat().st_size),
+        "zip_valid": False,
         "zip_entry_count": 0,
         "usd_layers": [],
         "textures": [],
         "texture_count": 0,
         "texture_total_bytes": 0,
         "textures_1x1": [],
+        "unreadable_textures": [],
+        "texture_basename_collisions": {},
         "other_entries": [],
         "container_warnings": [],
+        "container_errors": [],
     }
     try:
         with zipfile.ZipFile(usdz_path, "r") as zf:
+            info["zip_valid"] = True
             infolist = zf.infolist()
             info["zip_entry_count"] = len(infolist)
+            by_basename: Dict[str, List[str]] = defaultdict(list)
             for idx, entry in enumerate(infolist):
                 lower = entry.filename.lower()
                 if entry.compress_type != 0:
@@ -322,9 +374,11 @@ def inspect_container(usdz_path: Path) -> Dict[str, Any]:
                         }
                     )
                 elif lower.endswith(IMAGE_EXTENSIONS):
+                    norm = normalize_tex_ref(entry.filename)
+                    by_basename[Path(norm).name.lower()].append(norm)
                     tex_entry: Dict[str, Any] = {
                         "name": entry.filename,
-                        "normalized_name": normalize_tex_ref(entry.filename),
+                        "normalized_name": norm,
                         "ext": Path(entry.filename).suffix.lower(),
                         "size_bytes": entry.file_size,
                         "size_human": fmt_bytes(entry.file_size),
@@ -345,6 +399,9 @@ def inspect_container(usdz_path: Path) -> Dict[str, Any]:
                                     info["textures_1x1"].append(entry.filename)
                         except Exception as exc:
                             tex_entry["image_error"] = str(exc)
+                            info["unreadable_textures"].append(
+                                {"name": entry.filename, "error": str(exc)}
+                            )
                     info["textures"].append(tex_entry)
                     info["texture_total_bytes"] += entry.file_size
                 else:
@@ -353,12 +410,19 @@ def inspect_container(usdz_path: Path) -> Dict[str, Any]:
                     )
             info["texture_count"] = len(info["textures"])
             info["textures"].sort(key=lambda t: -t["size_bytes"])
-            if info["usd_layers"] and info["usd_layers"][0]["index"] != 0:
+            info["texture_basename_collisions"] = {
+                bn: paths for bn, paths in by_basename.items() if len(paths) > 1
+            }
+            if not info["usd_layers"]:
+                info["container_errors"].append("Aucune couche USD (.usd/.usda/.usdc) trouvée dans le conteneur USDZ.")
+            elif info["usd_layers"][0]["index"] != 0:
                 info["container_warnings"].append(
                     "La première entrée du conteneur USDZ n'est pas le fichier USD principal."
                 )
     except zipfile.BadZipFile as exc:
-        info["container_warnings"].append(f"Archive USDZ invalide : {exc}")
+        info["container_errors"].append(f"Archive USDZ invalide : {exc}")
+    except Exception as exc:
+        info["container_errors"].append(f"Erreur lecture conteneur : {type(exc).__name__}: {exc}")
     return info
 
 
@@ -368,6 +432,72 @@ def _input_has_authored_value(inp: Any) -> bool:
         return False
     attr = inp.GetAttr()
     return bool(attr and attr.HasAuthoredValue())
+
+
+def _walk_shader_graph_textures(
+    start_inp: Any,
+    visited_prims: Optional[Set[str]] = None,
+    depth: int = 0,
+    max_depth: int = 12,
+) -> List[Dict[str, Any]]:
+    """Parcourt récursivement les connexions de shaders pour retrouver textures directes et indirectes."""
+    if visited_prims is None:
+        visited_prims = set()
+    if not start_inp or depth > max_depth or not start_inp.HasConnectedSource():
+        return []
+    conn_result = UsdShade.ConnectableAPI.GetConnectedSources(start_inp)
+    sources = conn_result[0] if isinstance(conn_result, tuple) else conn_result
+    found: List[Dict[str, Any]] = []
+    for src in sources or []:
+        if not src or not getattr(src, "source", None):
+            continue
+        src_prim = src.source.GetPrim()
+        if not src_prim or not src_prim.IsValid():
+            continue
+        sp_str = str(src_prim.GetPath())
+        if sp_str in visited_prims:
+            continue
+        visited_prims.add(sp_str)
+
+        src_shader = UsdShade.Shader(src_prim)
+        sh_id = None
+        if src_shader and src_shader.GetIdAttr():
+            raw_id = src_shader.GetIdAttr().Get()
+            sh_id = str(raw_id) if raw_id is not None else None
+
+        file_inp = src_shader.GetInput("file") if src_shader else None
+        if file_inp and file_inp.Get():
+            entry: Dict[str, Any] = {
+                "source_prim": sp_str,
+                "source_name": str(getattr(src, "sourceName", "")),
+                "source_id": sh_id,
+                "texture_file": safe_value(file_inp.Get()),
+                "depth": depth,
+            }
+            cs_inp = src_shader.GetInput("sourceColorSpace")
+            if cs_inp and cs_inp.Get() is not None:
+                entry["color_space"] = str(cs_inp.Get())
+            st_inp = src_shader.GetInput("st")
+            if st_inp and st_inp.HasConnectedSource():
+                st_conn = UsdShade.ConnectableAPI.GetConnectedSources(st_inp)
+                st_sources = st_conn[0] if isinstance(st_conn, tuple) else st_conn
+                if st_sources and getattr(st_sources[0], "source", None):
+                    uv_prim = st_sources[0].source.GetPrim()
+                    if uv_prim and uv_prim.IsValid():
+                        uv_shader = UsdShade.Shader(uv_prim)
+                        vn = uv_shader.GetInput("varname") if uv_shader else None
+                        if vn and vn.Get() is not None:
+                            entry["uv_primvar"] = str(vn.Get())
+            found.append(entry)
+
+        # Continuer récursivement sur les inputs connectés du shader intermédiaire
+        if src_shader:
+            for sub_inp in src_shader.GetInputs():
+                if sub_inp and sub_inp.GetBaseName() == "st":
+                    continue
+                if sub_inp and sub_inp.HasConnectedSource():
+                    found.extend(_walk_shader_graph_textures(sub_inp, visited_prims, depth + 1, max_depth))
+    return found
 
 
 def extract_shader_input(shader: Any, input_name: str) -> Dict[str, Any]:
@@ -380,49 +510,7 @@ def extract_shader_input(shader: Any, input_name: str) -> Dict[str, Any]:
         return {}
     result: Dict[str, Any] = {}
     if has_connected:
-        conn_result = UsdShade.ConnectableAPI.GetConnectedSources(inp)
-        sources = conn_result[0] if isinstance(conn_result, tuple) else conn_result
-        links = []
-        for src in sources or []:
-            if not src or not getattr(src, "source", None):
-                continue
-            src_prim = src.source.GetPrim()
-            if not src_prim or not src_prim.IsValid():
-                continue
-            src_shader = UsdShade.Shader(src_prim)
-            src_info: Dict[str, Any] = {
-                "source_prim": str(src_prim.GetPath()),
-                "source_name": str(getattr(src, "sourceName", "")),
-                "source_id": (
-                    str(src_shader.GetIdAttr().Get())
-                    if src_shader and src_shader.GetIdAttr() and src_shader.GetIdAttr().Get() is not None
-                    else None
-                ),
-            }
-            if src_shader:
-                file_inp = src_shader.GetInput("file")
-                if file_inp:
-                    file_val = file_inp.Get()
-                    if file_val:
-                        src_info["texture_file"] = safe_value(file_val)
-                cs_inp = src_shader.GetInput("sourceColorSpace")
-                if cs_inp:
-                    cs_val = cs_inp.Get()
-                    if cs_val is not None:
-                        src_info["color_space"] = str(cs_val)
-                st_inp = src_shader.GetInput("st")
-                if st_inp and st_inp.HasConnectedSource():
-                    st_conn = UsdShade.ConnectableAPI.GetConnectedSources(st_inp)
-                    st_sources = st_conn[0] if isinstance(st_conn, tuple) else st_conn
-                    if st_sources and getattr(st_sources[0], "source", None):
-                        uv_prim = st_sources[0].source.GetPrim()
-                        if uv_prim and uv_prim.IsValid():
-                            uv_shader = UsdShade.Shader(uv_prim)
-                            varname_inp = uv_shader.GetInput("varname") if uv_shader else None
-                            uv_var = varname_inp.Get() if varname_inp else None
-                            if uv_var is not None:
-                                src_info["uv_primvar"] = str(uv_var)
-            links.append(src_info)
+        links = _walk_shader_graph_textures(inp)
         if links:
             result["connected_sources"] = links
     if has_authored:
@@ -434,7 +522,7 @@ def extract_shader_input(shader: Any, input_name: str) -> Dict[str, Any]:
 
 def inspect_materials(stage: Any, container_textures: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
     materials: List[Dict[str, Any]] = []
-    referenced_textures: set[str] = set()
+    referenced_textures: Set[str] = set()
     tracked_inputs = [
         "diffuseColor",
         "emissiveColor",
@@ -492,9 +580,10 @@ def inspect_materials(stage: Any, container_textures: List[Dict[str, Any]]) -> T
                     for link in links:
                         tex = link.get("texture_file")
                         if tex:
-                            referenced_textures.add(str(tex))
-                            if str(tex) not in mat_data["textures_used"]:
-                                mat_data["textures_used"].append(str(tex))
+                            norm_tex = normalize_tex_ref(str(tex))
+                            referenced_textures.add(norm_tex)
+                            if norm_tex not in mat_data["textures_used"]:
+                                mat_data["textures_used"].append(norm_tex)
                         cs = (link.get("color_space") or "").lower()
                         if inp_name == "normal" and cs == "srgb":
                             mat_data["inconsistencies"].append("normal_map_en_srgb")
@@ -504,7 +593,6 @@ def inspect_materials(stage: Any, container_textures: List[Dict[str, Any]]) -> T
                             mat_data["inconsistencies"].append("diffuse_map_en_raw")
 
             inps = mat_data["inputs"]
-            # Transparence
             op = inps.get("opacity", {})
             if "connected_sources" in op:
                 mat_data["flags"].append("transparent_map")
@@ -513,7 +601,6 @@ def inspect_materials(stage: Any, container_textures: List[Dict[str, Any]]) -> T
             if any(f.startswith("transparent") for f in mat_data["flags"]):
                 transparent_materials.append(mat_data["name"])
 
-            # Émissivité
             em = inps.get("emissiveColor", {})
             if "connected_sources" in em:
                 mat_data["flags"].append("emissive_map")
@@ -522,7 +609,6 @@ def inspect_materials(stage: Any, container_textures: List[Dict[str, Any]]) -> T
             if any(f.startswith("emissive") for f in mat_data["flags"]):
                 emissive_materials.append(mat_data["name"])
 
-            # Valeurs potentiellement incohérentes
             rough = inps.get("roughness", {})
             if "connected_sources" not in rough and isinstance(rough.get("value"), (int, float)):
                 if rough["value"] < 0.0 or rough["value"] > 1.0:
@@ -544,25 +630,21 @@ def inspect_materials(stage: Any, container_textures: List[Dict[str, Any]]) -> T
                 sh_entry: Dict[str, Any] = {"name": child.GetName(), "id": sh_id}
                 file_inp = sh.GetInput("file")
                 if file_inp and file_inp.Get():
-                    tf = safe_value(file_inp.Get())
+                    tf = normalize_tex_ref(str(safe_value(file_inp.Get())))
                     sh_entry["file"] = tf
-                    referenced_textures.add(str(tf))
-                    if str(tf) not in mat_data["textures_used"]:
-                        mat_data["textures_used"].append(str(tf))
+                    referenced_textures.add(tf)
+                    if tf not in mat_data["textures_used"]:
+                        mat_data["textures_used"].append(tf)
                 mat_data["shaders"].append(sh_entry)
 
         if mat_data["inconsistencies"]:
             inconsistent_materials.append({"name": mat_data["name"], "issues": mat_data["inconsistencies"]})
         materials.append(mat_data)
 
-    # Textures inutilisées (présentes dans le ZIP mais non référencées par aucun shader)
-    norm_refs = {normalize_tex_ref(r) for r in referenced_textures}
-    norm_ref_basenames = {Path(r).name.lower() for r in norm_refs}
-    unused_textures = []
-    for t in container_textures:
-        tnorm = t.get("normalized_name") or normalize_tex_ref(t["name"])
-        if tnorm not in norm_refs and Path(tnorm).name.lower() not in norm_ref_basenames:
-            unused_textures.append(t["name"])
+    # Correspondance stricte par chemin normalisé complet (sans confondre des homonymes)
+    embedded_paths = {t.get("normalized_name") or normalize_tex_ref(t["name"]) for t in container_textures}
+    unused_textures = sorted(embedded_paths - referenced_textures)
+    missing_references = sorted(referenced_textures - embedded_paths)
 
     summary = {
         "map_counts": dict(map_counts),
@@ -570,24 +652,70 @@ def inspect_materials(stage: Any, container_textures: List[Dict[str, Any]]) -> T
         "emissive_materials": emissive_materials,
         "inconsistent_materials": inconsistent_materials,
         "unused_embedded_textures": unused_textures,
+        "broken_texture_references": missing_references,
         "textures_1x1": [t["name"] for t in container_textures if t.get("is_1x1")],
     }
     return materials, sorted(referenced_textures), summary
 
 
+def decompose_rows_3x3(rows: List[List[float]], translation: Optional[List[float]] = None) -> Dict[str, Any]:
+    """Décompose une base 3x3 (lignes d'une Gf.Matrix4d) : échelle, non-uniformité, négatif, cisaillement, rotation."""
+    r0, r1, r2 = rows[0], rows[1], rows[2]
+
+    def norm(v: List[float]) -> float:
+        return math.sqrt(sum(c * c for c in v))
+
+    def dot(a: List[float], b: List[float]) -> float:
+        return sum(a[i] * b[i] for i in range(3))
+
+    sx, sy, sz = norm(r0), norm(r1), norm(r2)
+    det = (
+        r0[0] * (r1[1] * r2[2] - r1[2] * r2[1])
+        - r0[1] * (r1[0] * r2[2] - r1[2] * r2[0])
+        + r0[2] * (r1[0] * r2[1] - r1[1] * r2[0])
+    )
+    has_shear = False
+    if sx > 1e-8 and sy > 1e-8 and sz > 1e-8:
+        n0 = [c / sx for c in r0]
+        n1 = [c / sy for c in r1]
+        n2 = [c / sz for c in r2]
+        if max(abs(dot(n0, n1)), abs(dot(n0, n2)), abs(dot(n1, n2))) > 1e-3:
+            has_shear = True
+        has_rotation = (
+            abs(n0[0] - 1.0) > 1e-3 or abs(n1[1] - 1.0) > 1e-3 or abs(n2[2] - 1.0) > 1e-3
+        )
+    else:
+        has_rotation = False
+
+    min_s = min(sx, sy, sz)
+    max_s = max(sx, sy, sz)
+    is_non_uniform = (min_s > 1e-8 and (max_s / min_s) > 1.01) or (min_s <= 1e-8 and max_s > 1e-8)
+    return {
+        "world_translation": round_list(translation, 4) if translation is not None else None,
+        "world_scale_axes": [round(sx, 6), round(sy, 6), round(sz, 6)],
+        "determinant_3x3": round(det, 6),
+        "is_non_uniform_scale": is_non_uniform,
+        "has_negative_scale": det < -1e-8,
+        "has_shear": has_shear,
+        "has_rotation": has_rotation,
+    }
+
+
 def decompose_world_matrix(mat: Any) -> Dict[str, Any]:
-    """Décompose une Gf.Matrix4d en translation et échelles d'axes (longueurs des lignes/colonnes)."""
     try:
-        t = mat.ExtractTranslation()
-        sx = mat.GetRow3(0).GetLength()
-        sy = mat.GetRow3(1).GetLength()
-        sz = mat.GetRow3(2).GetLength()
-        return {
-            "world_translation": round_list(t, 4),
-            "world_scale_axes": [round(float(sx), 6), round(float(sy), 6), round(float(sz), 6)],
-        }
+        t = list(mat.ExtractTranslation())
+        rows = [list(mat.GetRow3(0)), list(mat.GetRow3(1)), list(mat.GetRow3(2))]
+        return decompose_rows_3x3(rows, t)
     except Exception:
-        return {"world_translation": None, "world_scale_axes": None}
+        return {
+            "world_translation": None,
+            "world_scale_axes": None,
+            "determinant_3x3": None,
+            "is_non_uniform_scale": False,
+            "has_negative_scale": False,
+            "has_shear": False,
+            "has_rotation": False,
+        }
 
 
 def summarize_transform(prim: Any, xform_cache: Any) -> Dict[str, Any]:
@@ -606,17 +734,13 @@ def summarize_transform(prim: Any, xform_cache: Any) -> Dict[str, Any]:
                     "value": safe_value(val),
                 }
             )
-    decomp: Dict[str, Any] = {"world_translation": None, "world_scale_axes": None}
     try:
         mat = xform_cache.GetLocalToWorldTransform(prim)
         decomp = decompose_world_matrix(mat)
     except Exception:
-        pass
-    return {
-        "local_ops": local_ops,
-        "world_translation": decomp["world_translation"],
-        "world_scale_axes": decomp["world_scale_axes"],
-    }
+        decomp = decompose_rows_3x3([[1, 0, 0], [0, 1, 0], [0, 0, 1]], None)
+    decomp["local_ops"] = local_ops
+    return decomp
 
 
 def compute_prim_bbox(prim: Any, bbox_cache: Any) -> Optional[Dict[str, Any]]:
@@ -655,92 +779,195 @@ def compute_union_bbox(bboxes: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
     }
 
 
-def detect_parasitic_candidates(meshes: List[Dict[str, Any]], up_axis: str, meters_per_unit: float) -> List[Dict[str, Any]]:
-    """Identifie les objets susceptibles de fausser la boîte englobante (jamais supprimés)."""
+def detect_parasitic_candidates(
+    meshes: List[Dict[str, Any]],
+    up_axis: str,
+    meters_per_unit: float,
+    overall_center_m: Optional[List[float]] = None,
+) -> List[Dict[str, Any]]:
+    """Détection multi-critères des objets parasites (ne conclut jamais sur le nom seul)."""
     candidates: List[Dict[str, Any]] = []
     up_idx = 1 if up_axis.upper() == "Y" else 2
     horiz_indices = [i for i in range(3) if i != up_idx]
 
     for m in meshes:
-        reasons: List[str] = []
+        signals: List[str] = []
         name = m["name"]
-        if any(rx.search(name) for rx in PARASITIC_NAME_PATTERNS):
-            reasons.append("nom_suspect_plan_ou_decor")
+        name_hit = any(rx.search(name) for rx in PARASITIC_NAME_PATTERNS)
+        if name_hit:
+            signals.append("nom_suspect")
         if m.get("face_count", 0) == 0:
-            reasons.append("mesh_vide_0_face")
+            signals.append("mesh_vide_0_face")
         bbox = m.get("bbox")
         if bbox and meters_per_unit:
             dims_m = [bbox["size"][i] * meters_per_unit for i in range(3)]
             h_max = max(dims_m[horiz_indices[0]], dims_m[horiz_indices[1]])
             v_size = dims_m[up_idx]
-            if h_max > 1.5 and v_size < 0.02 and m.get("face_count", 0) <= 20:
-                reasons.append("geometrie_plane_etendue_peu_de_faces")
-        if reasons:
-            candidates.append(
-                {
-                    "path": m["path"],
-                    "name": name,
-                    "faces": m.get("face_count", 0),
-                    "bbox_size": bbox["size"] if bbox else None,
-                    "reasons": reasons,
-                }
-            )
+            if h_max > 1.5 and v_size < 0.03 and m.get("face_count", 0) <= 24:
+                signals.append("geometrie_plane_etendue_peu_de_faces")
+            if overall_center_m is not None:
+                c_m = [bbox["center"][i] * meters_per_unit for i in range(3)]
+                dist = math.sqrt(sum((c_m[i] - overall_center_m[i]) ** 2 for i in horiz_indices))
+                if dist > 6.0:
+                    signals.append(f"eloigne_du_centre({dist:.1f}m)")
+        mat_name = (m.get("bound_material") or "").lower()
+        if any(k in mat_name for k in ("shadow", "plane", "ground", "backdrop")):
+            signals.append("materiau_decor_ou_ombre")
+
+        if not signals:
+            continue
+        # Pondération multi-critères : le nom seul = confiance faible
+        # Confiance élevée uniquement si géométrie clairement parasite (vide ou plan étendu + indice complémentaire).
+        # Un nom seul (ex. Plane_*, Ground) ou un simple objet de grille reste en confiance faible et N'EST JAMAIS exclu.
+        if "mesh_vide_0_face" in signals or (
+            "geometrie_plane_etendue_peu_de_faces" in signals
+            and ("nom_suspect" in signals or "materiau_decor_ou_ombre" in signals)
+        ):
+            confidence = "élevée"
+        elif "geometrie_plane_etendue_peu_de_faces" in signals or (
+            len(signals) >= 2 and "nom_suspect" not in signals
+        ):
+            confidence = "moyenne"
+        else:
+            confidence = "faible"
+
+        candidates.append(
+            {
+                "path": m["path"],
+                "name": name,
+                "faces": m.get("face_count", 0),
+                "bbox_size": bbox["size"] if bbox else None,
+                "bound_material": m.get("bound_material"),
+                "signals": signals,
+                "confidence": confidence,
+                "excluded_from_filtered_bbox": confidence == "élevée",
+            }
+        )
     return candidates
 
 
-def classify_automotive_parts(prims_info: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _is_pivot_usable(item: Dict[str, Any], meters_per_unit: float = 1.0) -> bool:
+    wt = item.get("world_translation")
+    bc = item.get("bbox_center")
+    if wt is None or bc is None:
+        return False
+    dist = math.sqrt(sum((wt[i] - bc[i]) ** 2 for i in range(3))) * meters_per_unit
+    return dist <= 0.15
+
+
+def detect_geometric_wheel_hypotheses(
+    meshes: List[Dict[str, Any]],
+    up_axis: str,
+    meters_per_unit: float,
+    overall_bbox: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Heuristique géométrique pure (hypothèse non confirmée) pour repérer des roues non nommées."""
+    if not overall_bbox or not meters_per_unit:
+        return []
+    up_idx = 1 if up_axis.upper() == "Y" else 2
+    floor_m = overall_bbox["min"][up_idx] * meters_per_unit
+    hypotheses: List[Dict[str, Any]] = []
+    for m in meshes:
+        bb = m.get("bbox")
+        if not bb or m.get("face_count", 0) < 20:
+            continue
+        dims_m = [bb["size"][i] * meters_per_unit for i in range(3)]
+        min_y_m = bb["min"][up_idx] * meters_per_unit
+        d_sorted = sorted(dims_m)
+        # Roue plausible : largeur 0.12-0.50m, diamètre 0.40-0.95m, quasi circulaire, proche du sol
+        if (
+            0.12 <= d_sorted[0] <= 0.55
+            and 0.40 <= d_sorted[1] <= 0.95
+            and 0.40 <= d_sorted[2] <= 0.95
+            and d_sorted[2] / max(d_sorted[1], 1e-6) <= 1.25
+            and abs(min_y_m - floor_m) <= 0.15
+        ):
+            hypotheses.append(
+                {
+                    "path": m["path"],
+                    "name": m["name"],
+                    "dims_m": [round(x, 3) for x in dims_m],
+                    "bbox_center": bb["center"],
+                    "source": "hypothèse_géométrique",
+                }
+            )
+    return hypotheses[:20]
+
+
+def classify_automotive_parts(
+    prims_info: List[Dict[str, Any]],
+    meters_per_unit: float = 1.0,
+) -> Dict[str, Any]:
     results: Dict[str, Any] = {}
     candidate_prims = [p for p in prims_info if p["type"] in ("Mesh", "Xform", "Scope")]
+
     for category, rule in PART_RULES.items():
         inc = [re.compile(pat, re.IGNORECASE) for pat in rule["include"]]
         exc = [re.compile(pat, re.IGNORECASE) for pat in rule["exclude"]]
-        matches = []
+        raw_matches = []
         for p in candidate_prims:
             name = p["name"]
             if any(rx.search(name) for rx in exc):
                 continue
             if any(rx.search(name) for rx in inc):
-                matches.append(
-                    {
-                        "path": p["path"],
-                        "name": name,
-                        "type": p["type"],
-                        "child_count": p.get("child_count", 0),
-                        "face_count": p.get("face_count"),
-                        "est_triangles": p.get("est_triangles"),
-                        "vertex_count": p.get("vertex_count"),
-                        "bbox_size": p.get("bbox", {}).get("size") if p.get("bbox") else None,
-                        "bbox_center": p.get("bbox", {}).get("center") if p.get("bbox") else None,
-                        "world_translation": p.get("transform", {}).get("world_translation") if p.get("transform") else None,
-                        "material": p.get("bound_material"),
-                    }
-                )
-        mesh_matches = [m for m in matches if m["type"] == "Mesh"]
-        xform_matches = [m for m in matches if m["type"] == "Xform"]
-        if not matches:
+                item = {
+                    "path": p["path"],
+                    "name": name,
+                    "type": p["type"],
+                    "child_count": p.get("child_count", 0),
+                    "face_count": p.get("face_count"),
+                    "est_triangles": p.get("est_triangles"),
+                    "vertex_count": p.get("vertex_count"),
+                    "bbox_size": p.get("bbox", {}).get("size") if p.get("bbox") else None,
+                    "bbox_center": p.get("bbox", {}).get("center") if p.get("bbox") else None,
+                    "world_translation": p.get("transform", {}).get("world_translation") if p.get("transform") else None,
+                    "material": p.get("bound_material"),
+                }
+                item["pivot_usable"] = _is_pivot_usable(item, meters_per_unit)
+                raw_matches.append(item)
+
+        # Déduplication hiérarchique : ne pas compter un groupe Xform ET ses Mesh enfants comme indépendants
+        matched_paths = sorted(m["path"] for m in raw_matches)
+        top_level_paths: List[str] = []
+        for mp in matched_paths:
+            if not any(is_descendant_of(mp, tp) and mp != tp for tp in top_level_paths):
+                top_level_paths.append(mp)
+
+        independent_components = [m for m in raw_matches if m["path"] in set(top_level_paths)]
+        xform_containers = [m for m in raw_matches if m["type"] == "Xform"]
+        scope_groups = [m for m in raw_matches if m["type"] == "Scope"]
+        mesh_matches = [m for m in raw_matches if m["type"] == "Mesh"]
+        # Les Xform/Scope NE SONT PAS comptés comme pièces géométriques indépendantes : seuls les Mesh le sont.
+        geometric_mesh_paths = sorted(m["path"] for m in mesh_matches)
+        pivot_usable_count = sum(1 for m in independent_components if m["pivot_usable"])
+
+        if not raw_matches:
             status = "non_detecte_par_nom"
             confidence = "incertaine"
-        elif len(xform_matches) >= 2 and any(m["child_count"] > 0 for m in xform_matches):
-            status = "elements_separes_candidats"
-            confidence = "confirmée_par_structure"
         elif len(mesh_matches) >= 2:
-            status = "elements_separes_candidats"
+            status = "meshes_geometriques_separes_candidats"
             confidence = "probable_par_nom"
         elif len(mesh_matches) == 1:
             status = "mesh_unique_a_verifier"
             confidence = "probable_par_nom"
         else:
-            status = "groupe_ou_scope_seulement"
+            status = "conteneur_xform_ou_scope_sans_mesh_nomme"
             confidence = "incertaine"
+
         results[category] = {
             "label": rule["label"],
             "status": status,
             "confidence": confidence,
-            "match_count": len(matches),
+            "raw_match_count": len(raw_matches),
+            "independent_component_count": len(independent_components),
+            "geometric_piece_count": len(geometric_mesh_paths),
+            "xform_container_count": len(xform_containers),
+            "scope_group_count": len(scope_groups),
+            "group_container_count": len(xform_containers) + len(scope_groups),
             "mesh_match_count": len(mesh_matches),
-            "xform_match_count": len(xform_matches),
-            "matches": matches[:30],
-            "truncated": len(matches) > 30,
+            "pivot_usable_count": pivot_usable_count,
+            "independent_components": independent_components[:30],
+            "truncated": len(independent_components) > 30,
         }
     return results
 
@@ -749,57 +976,121 @@ def analyze_orientation_clues(
     bbox_meters: Optional[List[float]],
     up_axis: str,
     automotive_parts: Dict[str, Any],
+    root_transforms: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     clues: Dict[str, Any] = {
         "dominant_longitudinal_axis": None,
-        "estimated_orientation_label": "indéterminée (validation visuelle requise)",
+        "probable_forward_direction": "indéterminé",
         "confidence": "faible",
         "evidence": [],
+        "contradictions": [],
         "visually_confirmed": False,
     }
+    axis_from_bbox = None
     if bbox_meters:
         up_idx = 1 if up_axis.upper() == "Y" else 2
         if up_idx == 1:
             span_x, span_z = bbox_meters[0], bbox_meters[2]
             if span_z > span_x * 1.15:
-                clues["dominant_longitudinal_axis"] = "Z"
-                clues["evidence"].append(f"Envergure horizontale : Z={span_z:.2f} m > X={span_x:.2f} m (axe longitudinal Z).")
+                axis_from_bbox = "Z"
+                clues["evidence"].append(f"Envergure horizontale : Z={span_z:.2f} m > X={span_x:.2f} m.")
             elif span_x > span_z * 1.15:
-                clues["dominant_longitudinal_axis"] = "X"
-                clues["evidence"].append(f"Envergure horizontale : X={span_x:.2f} m > Z={span_z:.2f} m (axe longitudinal X).")
+                axis_from_bbox = "X"
+                clues["evidence"].append(f"Envergure horizontale : X={span_x:.2f} m > Z={span_z:.2f} m.")
             else:
-                clues["dominant_longitudinal_axis"] = "indéterminé (proche carré)"
                 clues["evidence"].append(f"Envergure horizontale presque carrée : X={span_x:.2f} m, Z={span_z:.2f} m.")
 
+    # Disposition des roues indépendantes
+    wheel_centers = [
+        m["bbox_center"]
+        for m in automotive_parts["wheels"]["independent_components"]
+        if m.get("bbox_center")
+    ]
+    axis_from_wheels = None
+    if len(wheel_centers) >= 4:
+        xs = [c[0] for c in wheel_centers]
+        zs = [c[2] for c in wheel_centers]
+        span_wx = max(xs) - min(xs)
+        span_wz = max(zs) - min(zs)
+        if span_wz > span_wx * 1.05:
+            axis_from_wheels = "Z"
+        elif span_wx > span_wz * 1.05:
+            axis_from_wheels = "X"
+        clues["evidence"].append(
+            f"Disposition de {len(wheel_centers)} roues indépendantes : écart X={span_wx:.3f}, écart Z={span_wz:.3f}."
+        )
+        # Symétrie G/D approximative
+        mid_lat = (sum(xs) / len(xs)) if axis_from_wheels == "Z" else (sum(zs) / len(zs))
+        clues["evidence"].append(f"Axe de symétrie latéral moyen des roues : {mid_lat:+.3f}.")
+
+    if axis_from_bbox and axis_from_wheels and axis_from_bbox != axis_from_wheels:
+        clues["contradictions"].append(
+            f"Contradiction d'axe : bbox indique {axis_from_bbox} alors que l'écartement des roues indique {axis_from_wheels}."
+        )
+    dom = axis_from_wheels or axis_from_bbox
+    clues["dominant_longitudinal_axis"] = dom
+
     # Indices feux avant / arrière
-    hl_centers = [m["bbox_center"] for m in automotive_parts["headlights"]["matches"] if m.get("bbox_center")]
-    tl_centers = [m["bbox_center"] for m in automotive_parts["taillights_brakes"]["matches"] if m.get("bbox_center")]
-    dom = clues["dominant_longitudinal_axis"]
+    hl_centers = [m["bbox_center"] for m in automotive_parts["headlights"]["independent_components"] if m.get("bbox_center")]
+    tl_centers = [m["bbox_center"] for m in automotive_parts["taillights_brakes"]["independent_components"] if m.get("bbox_center")]
     if hl_centers and tl_centers and dom in ("X", "Z"):
         idx = 0 if dom == "X" else 2
         avg_hl = sum(c[idx] for c in hl_centers) / len(hl_centers)
         avg_tl = sum(c[idx] for c in tl_centers) / len(tl_centers)
-        if avg_hl < avg_tl:
-            sign = f"-{dom}"
+        if abs(avg_hl - avg_tl) < 0.05:
+            clues["contradictions"].append(
+                f"Phares et feux arrière ont presque la même position sur {dom} ({avg_hl:.3f} vs {avg_tl:.3f})."
+            )
         else:
-            sign = f"+{dom}"
-        clues["estimated_orientation_label"] = f"avant probable vers {sign} (indices feux)"
-        clues["confidence"] = "moyenne"
-        clues["evidence"].append(
-            f"Centroïdes sur {dom} : phares={avg_hl:.3f}, feux arrière={avg_tl:.3f} (avant probable {sign})."
-        )
+            sign = f"-{dom}" if avg_hl < avg_tl else f"+{dom}"
+            clues["probable_forward_direction"] = sign
+            clues["confidence"] = "moyenne" if not clues["contradictions"] else "faible"
+            clues["evidence"].append(
+                f"Centroïdes sur {dom} : phares={avg_hl:.3f}, feux arrière={avg_tl:.3f} -> sens avant probable {sign}."
+            )
     elif dom in ("X", "Z"):
-        clues["estimated_orientation_label"] = f"axe longitudinal probable {dom} (sens +/- non prouvé)"
-        clues["confidence"] = "faible"
+        clues["evidence"].append("Phares/feux arrière insuffisants pour trancher le sens +/- sur l'axe longitudinal.")
 
-    # Indices roues
-    wh_centers = [m["bbox_center"] for m in automotive_parts["wheels"]["matches"] if m.get("bbox_center")]
-    if wh_centers:
-        clues["evidence"].append(f"{len(wh_centers)} centroïde(s) de candidats 'roues' disponibles dans le JSON.")
-    else:
-        clues["evidence"].append("Aucun centroïde de roue identifiable par nom.")
+    # Rotations racine
+    if root_transforms:
+        rot_roots = [t["path"] for t in root_transforms if t.get("has_rotation")]
+        if rot_roots:
+            clues["evidence"].append(f"Rotation présente sur transform(s) racine : {', '.join(rot_roots[:3])}.")
 
     return clues
+
+
+def inspect_animations(stage: Any) -> Dict[str, Any]:
+    animated_attrs: List[Dict[str, Any]] = []
+    total_samples = 0
+    min_t: Optional[float] = None
+    max_t: Optional[float] = None
+    for prim in stage.Traverse():
+        for attr in prim.GetAttributes():
+            n = attr.GetNumTimeSamples()
+            if n > 0:
+                samples = attr.GetTimeSamples()
+                total_samples += n
+                if samples:
+                    lo, hi = float(min(samples)), float(max(samples))
+                    min_t = lo if min_t is None else min(min_t, lo)
+                    max_t = hi if max_t is None else max(max_t, hi)
+                if len(animated_attrs) < 50:
+                    animated_attrs.append(
+                        {
+                            "path": str(attr.GetPath()),
+                            "sample_count": n,
+                            "time_range": [float(min(samples)), float(max(samples))] if samples else None,
+                        }
+                    )
+    return {
+        "stage_has_authored_time_code_range": bool(stage.HasAuthoredTimeCodeRange()),
+        "animated_attribute_count": len(animated_attrs) if total_samples == 0 else max(len(animated_attrs), 1),
+        "total_time_samples": total_samples,
+        "time_range": [min_t, max_t] if min_t is not None and max_t is not None else None,
+        "animated_attributes": animated_attrs,
+        "note": "Une simple plage temporelle de scène (timeCodeRange) ne prouve pas une animation ; seuls les attributs avec timeSamples sont comptés.",
+    }
 
 
 def evaluate_dimension_confidence(dims_m: Optional[List[float]], up_axis: str, has_parasites: bool) -> Dict[str, Any]:
@@ -814,7 +1105,7 @@ def evaluate_dimension_confidence(dims_m: Optional[List[float]], up_axis: str, h
     if plausible and not has_parasites:
         return {
             "level": "élevé",
-            "reason": f"Dimensions plausibles pour un véhicule ({length:.2f}×{width:.2f}×{height:.2f} m), aucun parasite détecté.",
+            "reason": f"Dimensions plausibles ({length:.2f}×{width:.2f}×{height:.2f} m), aucun parasite détecté.",
         }
     if plausible and has_parasites:
         return {
@@ -823,7 +1114,7 @@ def evaluate_dimension_confidence(dims_m: Optional[List[float]], up_axis: str, h
         }
     return {
         "level": "faible",
-        "reason": f"Dimensions hors plage automobile usuelle ({length:.2f}×{width:.2f}×{height:.2f} m) — validation manuelle requise.",
+        "reason": f"Dimensions hors plage automobile usuelle ({length:.2f}×{width:.2f}×{height:.2f} m).",
     }
 
 
@@ -837,6 +1128,7 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
     up_axis_authored = bool(stage.HasAuthoredMetadata(UsdGeom.Tokens.upAxis))
     mpu_authored = bool(stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit))
     default_prim = stage.GetDefaultPrim()
+    default_prim_path = str(default_prim.GetPath()) if default_prim and default_prim.IsValid() else None
     time_code = Usd.TimeCode.Default()
 
     bbox_cache = UsdGeom.BBoxCache(
@@ -849,10 +1141,14 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
     hierarchy: List[Dict[str, Any]] = []
     meshes: List[Dict[str, Any]] = []
     top_level_transforms: List[Dict[str, Any]] = []
+    meshes_outside_default: List[str] = []
+    instance_prim_count = 0
+    instance_proxy_count = 0
+
     total_vertices = 0
     total_faces = 0
     total_est_triangles = 0
-    arity_counts = {"triangles": 0, "quads": 0, "ngons": 0}
+    arity_totals = {"triangles": 0, "quads": 0, "ngons": 0, "degenerate_faces": 0}
     max_depth = 0
     has_normals_count = 0
     has_uvs_count = 0
@@ -865,6 +1161,10 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
         depth = path_str.count("/") - 1
         max_depth = max(max_depth, depth)
         type_counts[type_name] += 1
+        if prim.IsInstance():
+            instance_prim_count += 1
+        if prim.IsInstanceProxy():
+            instance_proxy_count += 1
 
         entry: Dict[str, Any] = {
             "path": path_str,
@@ -880,42 +1180,38 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
             bbox = compute_prim_bbox(prim, bbox_cache)
             if bbox:
                 entry["bbox"] = bbox
-            if depth <= 3 and tr["local_ops"]:
+            if depth <= 3 and (tr["local_ops"] or tr["has_rotation"] or tr["has_shear"] or tr["has_negative_scale"]):
                 top_level_transforms.append(
                     {
                         "path": path_str,
                         "type": type_name,
                         "depth": depth,
                         "local_ops": tr["local_ops"],
-                        "world_scale_axes": tr["world_scale_axes"],
                         "world_translation": tr["world_translation"],
+                        "world_scale_axes": tr["world_scale_axes"],
+                        "is_non_uniform_scale": tr["is_non_uniform_scale"],
+                        "has_negative_scale": tr["has_negative_scale"],
+                        "has_shear": tr["has_shear"],
+                        "has_rotation": tr["has_rotation"],
                     }
                 )
 
         if prim.IsA(UsdGeom.Mesh):
+            if default_prim_path and not is_descendant_of(path_str, default_prim_path):
+                meshes_outside_default.append(path_str)
+
             mesh = UsdGeom.Mesh(prim)
             points = mesh.GetPointsAttr().Get()
             face_counts = mesh.GetFaceVertexCountsAttr().Get()
             v_count = len(points) if points is not None else 0
             f_count = len(face_counts) if face_counts is not None else 0
-
-            # Estimation exacte du nombre de triangles par triangulation en éventail
-            est_tris = 0
-            if face_counts is not None:
-                for c in face_counts:
-                    ci = int(c)
-                    if ci == 3:
-                        arity_counts["triangles"] += 1
-                    elif ci == 4:
-                        arity_counts["quads"] += 1
-                    elif ci > 4:
-                        arity_counts["ngons"] += 1
-                    if ci >= 3:
-                        est_tris += ci - 2
+            tri_info = estimate_triangles_from_face_counts(face_counts)
 
             total_vertices += v_count
             total_faces += f_count
-            total_est_triangles += est_tris
+            total_est_triangles += tri_info["est_triangles_fan"]
+            for k in arity_totals:
+                arity_totals[k] += tri_info[k]
 
             normals_attr = mesh.GetNormalsAttr()
             has_normals = bool(normals_attr and normals_attr.HasAuthoredValue())
@@ -929,8 +1225,7 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
                 if pv.GetPrimvarName().lower() in ("st", "uv", "uvmap", "texcoord", "st0", "st1")
                 or str(pv.GetTypeName()).lower().startswith("texcoord")
             ]
-            has_uvs = len(uv_names) > 0
-            if has_uvs:
+            if uv_names:
                 has_uvs_count += 1
 
             disp_color = mesh.GetDisplayColorAttr()
@@ -949,7 +1244,7 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
 
             entry["vertex_count"] = v_count
             entry["face_count"] = f_count
-            entry["est_triangles"] = est_tris
+            entry["est_triangles"] = tri_info["est_triangles_fan"]
             entry["has_normals"] = has_normals
             entry["uv_primvars"] = uv_names
             entry["bound_material"] = bound_mat
@@ -957,93 +1252,73 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
 
         hierarchy.append(entry)
 
-    # 3 boîtes englobantes comparées (en unités de scène après transformations monde)
-    stage_bbox_target = default_prim if default_prim and default_prim.IsValid() else stage.GetPseudoRoot()
-    bbox_complete = compute_prim_bbox(stage_bbox_target, bbox_cache)
-    bbox_meshes_only = compute_union_bbox([m["bbox"] for m in meshes if m.get("bbox")])
+    # 4 boîtes englobantes distinctes
+    bbox_pseudo_root = compute_prim_bbox(stage.GetPseudoRoot(), bbox_cache)
+    bbox_default_prim = compute_prim_bbox(default_prim, bbox_cache) if default_prim and default_prim.IsValid() else None
+    bbox_all_meshes = compute_union_bbox([m["bbox"] for m in meshes if m.get("bbox")])
 
-    parasitic_candidates = detect_parasitic_candidates(meshes, up_axis, meters_per_unit)
-    parasitic_paths = {p["path"] for p in parasitic_candidates}
+    overall_center_m = (
+        [bbox_all_meshes["center"][i] * meters_per_unit for i in range(3)]
+        if bbox_all_meshes and meters_per_unit
+        else None
+    )
+    parasitic_candidates = detect_parasitic_candidates(meshes, up_axis, meters_per_unit, overall_center_m)
+    # Seuls les parasites de confiance "élevée" sont exclus de la bbox filtrée (jamais faible/moyenne).
+    excluded_parasitic_paths = {p["path"] for p in parasitic_candidates if p.get("confidence") == "élevée"}
     bbox_filtered = compute_union_bbox(
-        [m["bbox"] for m in meshes if m.get("bbox") and m["path"] not in parasitic_paths]
+        [m["bbox"] for m in meshes if m.get("bbox") and m["path"] not in excluded_parasitic_paths]
     )
 
-    # Dimensions physiques en mètres (base : bbox_filtered si disponible, sinon complete)
     def to_meters(bb: Optional[Dict[str, Any]]) -> Optional[List[float]]:
         if not bb:
             return None
         return [round(bb["size"][i] * meters_per_unit, 4) for i in range(3)]
 
     axis_idx = 1 if up_axis.upper() == "Y" else 2
-    dims_complete_m = to_meters(bbox_complete)
-    dims_meshes_m = to_meters(bbox_meshes_only)
+    dims_pseudo_m = to_meters(bbox_pseudo_root)
+    dims_default_m = to_meters(bbox_default_prim)
+    dims_all_meshes_m = to_meters(bbox_all_meshes)
     dims_filtered_m = to_meters(bbox_filtered)
-    ground_offset_complete_m = round(bbox_complete["min"][axis_idx] * meters_per_unit, 4) if bbox_complete else None
     ground_offset_filtered_m = round(bbox_filtered["min"][axis_idx] * meters_per_unit, 4) if bbox_filtered else None
 
     materials, referenced_textures, mat_summary = inspect_materials(stage, container_info["textures"])
-    automotive_parts = classify_automotive_parts(hierarchy)
-    orientation_clues = analyze_orientation_clues(dims_filtered_m or dims_complete_m, up_axis, automotive_parts)
+    automotive_parts = classify_automotive_parts(hierarchy, meters_per_unit)
+    wheel_geo_hypotheses = detect_geometric_wheel_hypotheses(meshes, up_axis, meters_per_unit, bbox_filtered or bbox_all_meshes)
+    orientation_clues = analyze_orientation_clues(dims_filtered_m or dims_all_meshes_m, up_axis, automotive_parts, top_level_transforms)
+    animations = inspect_animations(stage)
     dim_confidence = evaluate_dimension_confidence(
-        dims_filtered_m or dims_complete_m, up_axis, bool(parasitic_candidates)
+        dims_filtered_m or dims_all_meshes_m, up_axis, bool(parasitic_candidates)
     )
 
-    # Classification des anomalies (confirmées vs probables vs à vérifier visuellement)
+    # Anomalies confirmées / probables / vérifications visuelles
     confirmed_anomalies: List[str] = []
     probable_anomalies: List[str] = []
     visual_checks: List[str] = [
-        "Confirmer visuellement l'orientation avant réelle du véhicule (cible AUTODROME : -Z avant, +Y haut, +X droite).",
-        "Contrôler les reflets peinture/clearcoat, les vitres, le carbone et les normales sous éclairage SceneKit/IBL.",
-        "Valider les pivots exacts des moyeux (rotation roue + braquage avant) et des étriers fixes.",
+        "Confirmer visuellement l'orientation avant réelle (cible AUTODROME : -Z avant, +Y haut, +X droite).",
+        "Contrôler peintures/clearcoat, vitres, carbone et normales sous éclairage SceneKit/IBL.",
+        "Valider les pivots exacts des moyeux (roues) et la fixité des étriers.",
     ]
 
+    if meshes_outside_default:
+        confirmed_anomalies.append(f"{len(meshes_outside_default)} mesh(s) situé(s) en dehors de defaultPrim.")
     if up_axis.upper() != "Y":
         confirmed_anomalies.append(f"upAxis={up_axis} (cible AUTODROME : Y).")
     if abs(meters_per_unit - 1.0) > 1e-4:
-        confirmed_anomalies.append(
-            f"metersPerUnit={meters_per_unit} ({'explicite' if mpu_authored else 'valeur par défaut'}) — cible : 1.0."
-        )
+        confirmed_anomalies.append(f"metersPerUnit={meters_per_unit} ({'explicite' if mpu_authored else 'défaut'}) — cible : 1.0.")
     if ground_offset_filtered_m is not None and abs(ground_offset_filtered_m) > 0.02:
-        confirmed_anomalies.append(
-            f"Bas de géométrie (hors parasites) décalé du sol : {ground_offset_filtered_m:+.4f} m (cible : 0.0 m)."
-        )
-    if bbox_filtered:
-        cx, _, cz = bbox_filtered["center"]
-        cx_m, cz_m = cx * meters_per_unit, cz * meters_per_unit
-        if abs(cx_m) > 0.08 or abs(cz_m) > 0.08:
-            confirmed_anomalies.append(
-                f"Centre horizontal (hors parasites) décalé : X={cx_m:+.3f} m, Z={cz_m:+.3f} m."
-            )
-    if type_counts.get("Mesh", 0) == 1:
-        confirmed_anomalies.append("Un seul Mesh dans toute la scène (géométrie entièrement fusionnée).")
-    if total_est_triangles > 500_000:
-        confirmed_anomalies.append(
-            f"Charge géométrique élevée : ~{total_est_triangles:,} triangles estimés ({total_faces:,} faces USD)."
-        )
-    if has_uvs_count == 0 and len(meshes) > 0:
-        confirmed_anomalies.append("Aucune UV détectée sur l'ensemble des meshes.")
+        confirmed_anomalies.append(f"Bas de géométrie (hors parasites) décalé du sol : {ground_offset_filtered_m:+.4f} m.")
+    if mat_summary["broken_texture_references"]:
+        confirmed_anomalies.append(f"{len(mat_summary['broken_texture_references'])} référence(s) de texture cassée(s).")
     if mat_summary["textures_1x1"]:
-        confirmed_anomalies.append(f"{len(mat_summary['textures_1x1'])} texture(s) 1×1 détectée(s).")
+        probable_anomalies.append(f"{len(mat_summary['textures_1x1'])} texture(s) 1×1 (anomalie potentielle à vérifier : peut être intentionnelle).")
+    if arity_totals["ngons"] > 0:
+        probable_anomalies.append(f"{arity_totals['ngons']:,} n-gon(s) présent(s) : vraie triangulation requise pour compte exact de triangles.")
     if mat_summary["unused_embedded_textures"]:
-        probable_anomalies.append(
-            f"{len(mat_summary['unused_embedded_textures'])} texture(s) embarquée(s) non référencée(s) par aucun shader."
-        )
+        probable_anomalies.append(f"{len(mat_summary['unused_embedded_textures'])} texture(s) embarquée(s) inutilisée(s).")
     if parasitic_candidates:
-        probable_anomalies.append(
-            f"{len(parasitic_candidates)} objet(s) parasite(s) ou plan(s) candidat(s) détecté(s)."
-        )
-    if mat_summary["inconsistent_materials"]:
-        probable_anomalies.append(
-            f"{len(mat_summary['inconsistent_materials'])} matériau(x) avec valeurs/colorSpace potentiellement incohérents."
-        )
-    if automotive_parts["wheels"]["status"] == "non_detecte_par_nom":
-        visual_checks.append(
-            "Aucune roue identifiable par nom : vérifier visuellement si les roues sont regroupées ou nommées autrement."
-        )
-    if automotive_parts["lights_generic"]["match_count"] > 0:
-        visual_checks.append(
-            "Des éclairages ont un nom générique ('lights'/'lamps') : distinguer phares avant et feux arrière visuellement."
-        )
+        probable_anomalies.append(f"{len(parasitic_candidates)} objet(s) parasite(s) candidat(s).")
+    if orientation_clues["contradictions"]:
+        probable_anomalies.extend(orientation_clues["contradictions"])
 
     return {
         "stage": {
@@ -1051,15 +1326,16 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
             "up_axis_authored": up_axis_authored,
             "meters_per_unit": meters_per_unit,
             "meters_per_unit_authored": mpu_authored,
-            "default_prim": str(default_prim.GetPath()) if default_prim and default_prim.IsValid() else None,
-            "has_time_samples": stage.HasAuthoredTimeCodeRange(),
+            "default_prim": default_prim_path,
+            "meshes_outside_default_prim_count": len(meshes_outside_default),
+            "meshes_outside_default_prim": meshes_outside_default[:20],
+            "instance_prim_count": instance_prim_count,
+            "instance_proxy_count": instance_proxy_count,
+            "traversal_exhaustive": instance_prim_count == 0,
+            "transform_convention": "Gf.Matrix4d row-major; XformCache.GetLocalToWorldTransform applique les parents une seule fois.",
+            "unit_correction_note": "Ne jamais conclure à un redimensionnement sans preuve : distinguer metersPerUnit (métadonnée) d'un bake d'échelle géométrique.",
         },
-        "calculation_method": {
-            "bbox_space": "world_space",
-            "api": "UsdGeom.BBoxCache.ComputeWorldBound + ComputeAlignedRange (toutes transformations parentes appliquées une seule fois par OpenUSD)",
-            "unit_conversion": "dimensions_meters = world_bbox_size * metersPerUnit",
-            "triangle_estimation": "exact_for_convex_fan_triangulation: sum(max(0, faceVertexCount - 2))",
-        },
+        "animations": animations,
         "counts": {
             "total_prims": len(hierarchy),
             "max_depth": max_depth,
@@ -1069,10 +1345,11 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
             "materials": len(materials),
             "shaders": type_counts.get("Shader", 0),
             "referenced_textures": len(referenced_textures),
-            "total_vertices": total_vertices,
+            "total_vertices_exact": total_vertices,
             "total_faces_exact": total_faces,
-            "total_triangles_estimated": total_est_triangles,
-            "face_arity": arity_counts,
+            "total_triangles_fan_estimate": total_est_triangles,
+            "requires_true_triangulation": arity_totals["ngons"] > 0,
+            "face_arity": arity_totals,
             "meshes_with_normals": has_normals_count,
             "meshes_with_uvs": has_uvs_count,
             "meshes_with_display_color": has_display_color_count,
@@ -1080,18 +1357,19 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
             "subdivision_schemes": dict(subdiv_schemes),
         },
         "geometry": {
-            "bbox_complete_world_stage_units": bbox_complete,
-            "bbox_meshes_only_world_stage_units": bbox_meshes_only,
-            "bbox_filtered_no_parasites_world_stage_units": bbox_filtered,
-            "dimensions_complete_meters": dims_complete_m,
-            "dimensions_meshes_only_meters": dims_meshes_m,
+            "bbox_pseudo_root_world": bbox_pseudo_root,
+            "bbox_default_prim_world": bbox_default_prim,
+            "bbox_all_meshes_world": bbox_all_meshes,
+            "bbox_filtered_no_parasites_world": bbox_filtered,
+            "dimensions_pseudo_root_meters": dims_pseudo_m,
+            "dimensions_default_prim_meters": dims_default_m,
+            "dimensions_all_meshes_meters": dims_all_meshes_m,
             "dimensions_filtered_meters": dims_filtered_m,
-            "ground_offset_complete_meters": ground_offset_complete_m,
             "ground_offset_filtered_meters": ground_offset_filtered_m,
             "dimension_confidence": dim_confidence,
             "parasitic_candidates": parasitic_candidates,
             "top_level_transforms": top_level_transforms[:40],
-            "top_meshes_by_triangles": sorted(
+            "top_meshes_by_triangles_estimate": sorted(
                 [
                     {
                         "path": m["path"],
@@ -1101,8 +1379,6 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
                         "est_triangles": m["est_triangles"],
                         "bbox_size": m.get("bbox", {}).get("size"),
                         "material": m.get("bound_material"),
-                        "has_normals": m.get("has_normals"),
-                        "uv_primvars": m.get("uv_primvars"),
                     }
                     for m in meshes
                 ],
@@ -1111,6 +1387,7 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
         },
         "orientation_clues": orientation_clues,
         "automotive_parts": automotive_parts,
+        "wheel_geometric_hypotheses": wheel_geo_hypotheses,
         "materials": materials,
         "materials_summary": mat_summary,
         "referenced_textures": referenced_textures,
@@ -1119,159 +1396,79 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
         "probable_anomalies": probable_anomalies,
         "visual_checks_required": visual_checks,
         "limitations": [
-            "Aucun rendu 3D réel n'est effectué : les matériaux, normales visuelles et sens avant/arrière restent à confirmer visuellement.",
-            "La détection de pièces repose sur les noms et la structure de la hiérarchie ; une géométrie fusionnée ou mal nommée peut contenir des roues sans être listée.",
-            "Le nombre de triangles est une estimation exacte pour triangulation en éventail des polygones convexes.",
+            "Aucun rendu 3D réel effectué : orientation, matériaux et pivots restent à confirmer visuellement.",
+            "L'estimation de triangulation (fan) est exacte pour les polygones convexes, mais une vraie triangulation est requise en présence de n-gons.",
+            "Les heuristiques géométriques sur les roues sont des hypothèses et ne remplacent pas une inspection visuelle.",
         ],
     }
 
 
 def render_markdown_report(report: Dict[str, Any]) -> str:
     lines: List[str] = []
-    lines.append("# AUTODROME — Audit technique fiabilisé des modèles USDZ (v2)")
+    lines.append("# AUTODROME — Audit technique fiabilisé des modèles USDZ (v4)")
     lines.append("")
     lines.append(f"- Date (UTC) : `{report['generated_at_utc']}`")
     lines.append(f"- Mode d'exécution : `{report['mode']}`")
     lines.append(f"- OpenUSD (`pxr`) : `{report['pxr_version'] or 'INDISPONIBLE'}`")
-    lines.append(f"- Pillow : `{'Disponible' if report['has_pil'] else 'Absent'}`")
-    lines.append(f"- Modèles ciblés : **{len(report['models'])}** (3 actifs CC BY 4.0 + 2 supplémentaires CC BY 4.0)")
-    lines.append(f"- Modèles CC BY-NC exclus : {', '.join(f'`{m}`' for m in EXCLUDED_NC_MODELS)}")
-    lines.append(f"- Convention cible : racine `{AUTODROME_TARGET_CONVENTION['root_name']}`, `1 u = 1 m`, `{AUTODROME_TARGET_CONVENTION['up_axis']}` haut, `{AUTODROME_TARGET_CONVENTION['forward_axis']}` avant, `{AUTODROME_TARGET_CONVENTION['right_axis']}` droite.")
+    lines.append(f"- Modèles : **{len(report['models'])}** (complets={report['summary_counts']['complet']}, partiels={report['summary_counts']['partiel']}, échoués={report['summary_counts']['échoué']})")
+    lines.append(f"- Convention cible : `{AUTODROME_TARGET_CONVENTION['root_name']}`, `1 u = 1 m`, `{AUTODROME_TARGET_CONVENTION['up_axis']}` haut, `{AUTODROME_TARGET_CONVENTION['forward_axis']}` avant, `{AUTODROME_TARGET_CONVENTION['right_axis']}` droite.")
     lines.append("")
-
-    # Tableau comparatif
     lines.append("## Comparatif synthétique")
     lines.append("")
     if report["mode"] == "openusd_full":
-        lines.append("| Véhicule | Statut | Taille | Meshes | Faces | ~Triangles | Dim. filtrées (m) | Conf. dim. | Orient. probable | Sol (m) |")
+        lines.append("| Véhicule | Audit | Taille | Meshes | Faces (exact) | ~Tri (est.) | Dim. filtrées (m) | Conf. | Orient. | Anim. USD |")
         lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |")
         for m in report["models"]:
-            if m.get("error"):
-                lines.append(f"| {m['label']} | `{m['status']}` | — | ERREUR | — | — | — | — | — | `{m['error']}` |")
+            if not m.get("openusd"):
+                lines.append(f"| {m['label']} | `{m['audit_status']}` | — | — | — | — | — | — | — | — |")
                 continue
-            c = m["container"]
             o = m["openusd"]
-            dims = o["geometry"]["dimensions_filtered_meters"] or o["geometry"]["dimensions_complete_meters"]
-            dims_str = f"{dims[0]:.2f}×{dims[1]:.2f}×{dims[2]:.2f}" if dims else "n/d"
-            sol = o["geometry"]["ground_offset_filtered_meters"]
-            sol_str = f"{sol:+.3f}" if sol is not None else "n/d"
+            dims = o["geometry"]["dimensions_filtered_meters"] or o["geometry"]["dimensions_all_meshes_meters"]
+            ds = f"{dims[0]:.2f}×{dims[1]:.2f}×{dims[2]:.2f}" if dims else "n/d"
             lines.append(
-                f"| {m['label']} | `{m['status']}` | {c['file_size_human']} | "
+                f"| {m['label']} | `{m['audit_status']}` | {m['container']['file_size_human']} | "
                 f"{o['counts']['meshes']} | {o['counts']['total_faces_exact']:,} | "
-                f"~{o['counts']['total_triangles_estimated']:,} | {dims_str} | "
+                f"~{o['counts']['total_triangles_fan_estimate']:,} | {ds} | "
                 f"{o['geometry']['dimension_confidence']['level']} | "
-                f"{o['orientation_clues']['estimated_orientation_label']} | {sol_str} |"
+                f"{o['orientation_clues']['probable_forward_direction']} ({o['orientation_clues']['confidence']}) | "
+                f"{o['animations']['total_time_samples']} |"
             )
     else:
-        lines.append("| Véhicule | Statut | Taille | Couche USD | Taille USD | Textures | 1×1 | Poids textures |")
+        lines.append("| Véhicule | Audit | Taille | Couche USD | Textures | 1×1 | Illisibles | Collisions nom |")
         lines.append("| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |")
         for m in report["models"]:
-            if m.get("error"):
-                lines.append(f"| {m['label']} | `{m['status']}` | — | ERREUR | — | — | — | `{m['error']}` |")
-                continue
-            c = m["container"]
-            usd_fmt = c["usd_layers"][0]["format"] if c["usd_layers"] else "?"
-            usd_size = c["usd_layers"][0]["size_human"] if c["usd_layers"] else "?"
+            c = m.get("container", {})
+            fmt = c["usd_layers"][0]["format"] if c.get("usd_layers") else "?"
             lines.append(
-                f"| {m['label']} | `{m['status']}` | {c['file_size_human']} | {usd_fmt} | "
-                f"{usd_size} | {c['texture_count']} | {len(c['textures_1x1'])} | {fmt_bytes(c['texture_total_bytes'])} |"
+                f"| {m['label']} | `{m['audit_status']}` | {c.get('file_size_human', '—')} | {fmt} | "
+                f"{c.get('texture_count', 0)} | {len(c.get('textures_1x1', []))} | "
+                f"{len(c.get('unreadable_textures', []))} | {len(c.get('texture_basename_collisions', {}))} |"
             )
     lines.append("")
-
-    # Fiches détaillées
     for m in report["models"]:
-        lines.append(f"## {m['label']}")
+        lines.append(f"## {m['label']} (`{m['audit_status']}`)")
         lines.append("")
-        lines.append(f"- Fichier : `{m['path']}` | Statut : `{m['status']}` | Licence : **{m['license']}**")
+        lines.append(f"- Fichier : `{m['path']}` | Licence : **{m['license']}**")
         if m.get("error"):
-            lines.append(f"- **Erreur d'analyse** : `{m['error']}`")
-            lines.append("")
-            continue
-
-        c = m["container"]
-        lines.append(f"- Conteneur : **{c['file_size_human']}** ({c['zip_entry_count']} entrées), textures : **{c['texture_count']}** ({fmt_bytes(c['texture_total_bytes'])}), textures 1×1 : **{len(c['textures_1x1'])}**")
-        if c["container_warnings"]:
-            for w in c["container_warnings"]:
-                lines.append(f"- ⚠️ Conteneur : {w}")
-
+            lines.append(f"- **Erreur** : `{m['error']}`")
         if m.get("openusd"):
             o = m["openusd"]
+            g = o["geometry"]
             st = o["stage"]
-            geo = o["geometry"]
-            cnt = o["counts"]
-            ms = o["materials_summary"]
-
-            lines.append("")
-            lines.append("### Unités, transformations et boîtes englobantes")
-            lines.append("")
             lines.append(f"- `upAxis` : `{st['up_axis']}` ({'explicite' if st['up_axis_authored'] else 'défaut'}) | `metersPerUnit` : `{st['meters_per_unit']}` ({'explicite' if st['meters_per_unit_authored'] else 'défaut'})")
-            lines.append(f"- Méthode : `{o['calculation_method']['api']}`")
-            lines.append(f"- Dimensions complète (m) : `{geo['dimensions_complete_meters']}` | meshes seuls (m) : `{geo['dimensions_meshes_only_meters']}` | hors parasites (m) : `{geo['dimensions_filtered_meters']}`")
-            lines.append(f"- Confiance dimensions : **{geo['dimension_confidence']['level']}** — {geo['dimension_confidence']['reason']}")
-            if geo["top_level_transforms"]:
-                lines.append("- Transformations principales (profondeur ≤ 3) :")
-                for tr in geo["top_level_transforms"][:10]:
-                    ops_s = ", ".join(f"{op['op_name']}={op['value']}" for op in tr["local_ops"][:3])
-                    lines.append(f"  - `{tr['path']}` ({tr['type']}) : `{ops_s}` | échelle monde `{tr['world_scale_axes']}`")
-            if geo["parasitic_candidates"]:
-                lines.append("- Objets parasites candidats (non supprimés) :")
-                for pc in geo["parasitic_candidates"][:10]:
-                    lines.append(f"  - `{pc['path']}` ({pc['faces']} faces) — {', '.join(pc['reasons'])}")
-
-            lines.append("")
-            lines.append("### Indices d'orientation")
-            lines.append("")
+            lines.append(f"- Meshes hors `defaultPrim` : **{st['meshes_outside_default_prim_count']}**")
+            lines.append(f"- BBox (m) — pseudo-root : `{g['dimensions_pseudo_root_meters']}` | defaultPrim : `{g['dimensions_default_prim_meters']}` | tous meshes : `{g['dimensions_all_meshes_meters']}` | hors parasites : `{g['dimensions_filtered_meters']}`")
             ori = o["orientation_clues"]
-            lines.append(f"- Estimation : **{ori['estimated_orientation_label']}** (confiance : `{ori['confidence']}`, confirmée visuellement : `non`)")
-            for ev in ori["evidence"]:
-                lines.append(f"  - {ev}")
-
-            lines.append("")
-            lines.append("### Performance (mesures exactes vs estimations)")
-            lines.append("")
-            fa = cnt["face_arity"]
-            lines.append(
-                f"- Exact : **{cnt['meshes']}** meshes, **{cnt['total_vertices']:,}** sommets, "
-                f"**{cnt['total_faces_exact']:,}** faces USD (tri={fa['triangles']:,}, quad={fa['quads']:,}, ngon={fa['ngons']:,}), "
-                f"**{cnt['materials']}** matériaux, **{c['texture_count']}** textures embarquées (**{cnt['referenced_textures']}** réf.)."
-            )
-            lines.append(f"- Estimé : **~{cnt['total_triangles_estimated']:,}** triangles après triangulation.")
-
-            lines.append("")
-            lines.append("### Éléments automobiles (anti-faux-positifs)")
-            lines.append("")
-            lines.append("| Catégorie | Statut | Confiance | Mesh | Xform | Exemples |")
-            lines.append("| --- | --- | --- | ---: | ---: | --- |")
-            for cat in o["automotive_parts"].values():
-                ex = ", ".join(f"`{x['name']}`" for x in cat["matches"][:4]) or "—"
-                if cat["match_count"] > 4:
-                    ex += f" (+{cat['match_count'] - 4})"
-                lines.append(f"| {cat['label']} | `{cat['status']}` | `{cat['confidence']}` | {cat['mesh_match_count']} | {cat['xform_match_count']} | {ex} |")
-
-            lines.append("")
-            lines.append("### Matériaux et textures")
-            lines.append("")
-            lines.append(f"- Maps connectées : `{ms['map_counts']}`")
-            lines.append(f"- Matériaux transparents : **{len(ms['transparent_materials'])}** | émissifs : **{len(ms['emissive_materials'])}** | incohérences potentielles : **{len(ms['inconsistent_materials'])}**")
-            lines.append(f"- Textures embarquées inutilisées : **{len(ms['unused_embedded_textures'])}** | textures 1×1 : **{len(ms['textures_1x1'])}**")
-
-            lines.append("")
-            lines.append("### Synthèse des anomalies et vérifications")
-            lines.append("")
-            lines.append("- **Anomalies confirmées** : " + (" ; ".join(o["confirmed_anomalies"]) if o["confirmed_anomalies"] else "aucune."))
-            lines.append("- **Anomalies probables** : " + (" ; ".join(o["probable_anomalies"]) if o["probable_anomalies"] else "aucune."))
-            lines.append("- **À vérifier visuellement** : " + " ; ".join(o["visual_checks_required"]))
-            lines.append("- **Limitations** : " + " ; ".join(o["limitations"]))
-        else:
-            lines.append("")
-            lines.append("*Inspection OpenUSD non exécutée (mode `--container-only`).*")
+            lines.append(f"- Orientation : axe=`{ori['dominant_longitudinal_axis']}`, avant probable=`{ori['probable_forward_direction']}` (confiance `{ori['confidence']}`, visuellement confirmée: `non`)")
+            lines.append(f"- Animations USD : `{o['animations']['total_time_samples']}` timeSamples (`{o['animations']['time_range']}`)")
+            lines.append(f"- Roues indépendantes (noms) : `{o['automotive_parts']['wheels']['independent_component_count']}` (pivots exploitables : `{o['automotive_parts']['wheels']['pivot_usable_count']}`) | hypothèses géométriques : `{len(o['wheel_geometric_hypotheses'])}`")
+            lines.append(f"- Textures cassées : `{len(o['materials_summary']['broken_texture_references'])}` | inutilisées : `{len(o['materials_summary']['unused_embedded_textures'])}` | 1×1 : `{len(o['materials_summary']['textures_1x1'])}`")
         lines.append("")
-
     return "\n".join(lines).rstrip() + "\n"
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit technique fiabilisé (v2) des modèles USDZ d'AUTODROME.")
+    parser = argparse.ArgumentParser(description="Audit technique fiabilisé (v4) des modèles USDZ d'AUTODROME.")
     parser.add_argument("--repo-root", default=".", help="Racine du dépôt AUTODROME (défaut : .).")
     parser.add_argument("--output-dir", default="audit_output", help="Dossier de sortie.")
     parser.add_argument("--container-only", action="store_true", help="Inspecter uniquement les conteneurs ZIP/USDZ.")
@@ -1295,8 +1492,9 @@ def main() -> int:
         except Exception:
             pxr_version = "importé (version inconnue)"
 
+    summary_counts = {"complet": 0, "partiel": 0, "échoué": 0}
     report: Dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 4,
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "mode": "container_only" if args.container_only else "openusd_full",
         "pxr_version": pxr_version,
@@ -1304,38 +1502,57 @@ def main() -> int:
         "target_convention": AUTODROME_TARGET_CONVENTION,
         "excluded_non_commercial_models": EXCLUDED_NC_MODELS,
         "models": [],
+        "summary_counts": summary_counts,
         "failed_models_count": 0,
     }
 
-    failures = 0
     for spec in TARGET_MODELS:
         model_path = repo_root / spec["path"]
         entry: Dict[str, Any] = dict(spec)
         if not model_path.is_file():
+            entry["audit_status"] = "échoué"
             entry["error"] = f"Fichier introuvable : {spec['path']}"
-            failures += 1
+            summary_counts["échoué"] += 1
             report["models"].append(entry)
             continue
 
-        entry["container"] = inspect_container(model_path)
-        if not args.container_only:
-            try:
-                entry["openusd"] = inspect_stage_pxr(model_path, entry["container"])
-            except Exception as exc:
-                entry["error"] = f"Échec analyse OpenUSD : {type(exc).__name__}: {exc}"
-                failures += 1
+        container = inspect_container(model_path)
+        entry["container"] = container
+        if container["container_errors"]:
+            entry["audit_status"] = "échoué"
+            entry["error"] = " ; ".join(container["container_errors"])
+            summary_counts["échoué"] += 1
+            report["models"].append(entry)
+            continue
+
+        if args.container_only:
+            entry["audit_status"] = "partiel" if container["unreadable_textures"] else "complet"
+            summary_counts[entry["audit_status"]] += 1
+            report["models"].append(entry)
+            continue
+
+        try:
+            ousd = inspect_stage_pxr(model_path, container)
+            entry["openusd"] = ousd
+            is_partial = bool(container["unreadable_textures"] or ousd["materials_summary"]["broken_texture_references"])
+            entry["audit_status"] = "partiel" if is_partial else "complet"
+        except Exception as exc:
+            entry["audit_status"] = "échoué"
+            entry["error"] = f"Échec analyse OpenUSD : {type(exc).__name__}: {exc}"
+        summary_counts[entry["audit_status"]] += 1
         report["models"].append(entry)
 
-    report["failed_models_count"] = failures
+    report["failed_models_count"] = summary_counts["échoué"]
     json_path = out_dir / "AUDIT_USDZ.json"
     md_path = out_dir / "AUDIT_USDZ.md"
     json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     md_path.write_text(render_markdown_report(report), encoding="utf-8")
 
-    print(f"Audit terminé ({report['mode']}) — échecs : {failures}/{len(TARGET_MODELS)}.")
-    print(f"- Markdown : {md_path}")
-    print(f"- JSON     : {json_path}")
-    return 1 if failures > 0 else 0
+    print(
+        f"Audit v4 terminé ({report['mode']}) — complets={summary_counts['complet']}, "
+        f"partiels={summary_counts['partiel']}, échoués={summary_counts['échoué']}."
+    )
+    return 1 if summary_counts["échoué"] > 0 else 0
 
 
 if __name__ == "__main__":

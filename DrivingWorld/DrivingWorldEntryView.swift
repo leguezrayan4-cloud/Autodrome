@@ -74,7 +74,7 @@ struct DrivingWorldEntryView: View {
             .navigationTitle("Conduite libre")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("Fermer") {
                         dismiss()
                     }

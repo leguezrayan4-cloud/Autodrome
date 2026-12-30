@@ -22,7 +22,9 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
     }
 
     private let saveStore: DrivingSaveStore
+    private let saveQueue = DispatchQueue(label: "autodrome.driving.save", qos: .utility)
     private let vehicleID: String
+    private let physics: ComputedVehiclePhysics
     private let onSaveError: (String) -> Void
     private let chassis: SCNNode
     private let vehicle: SCNPhysicsVehicle
@@ -38,11 +40,17 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
     init(
         definition: CarDefinition,
         saveStore: DrivingSaveStore = DrivingSaveStore(),
+        profileStore: AutodromeSaveStore = AutodromeSaveStore(),
         onSaveError: @escaping (String) -> Void
     ) throws {
         self.saveStore = saveStore
         vehicleID = definition.id
         self.onSaveError = onSaveError
+
+        let spec = VehicleCatalog.spec(for: definition)
+        let upgrades = profileStore.upgrades(for: definition.id)
+        let computedPhysics = ComputedVehiclePhysics.compute(base: spec.basePhysics, loadout: upgrades)
+        self.physics = computedPhysics
 
         let scene = DrivingWorldSceneBuilder.buildScene()
         self.scene = scene
@@ -58,7 +66,7 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
         chassis.position = initialTransform.scenePosition
         chassis.eulerAngles.y = initialTransform.sceneYaw
         chassis.physicsBody = SCNPhysicsBody(type: .dynamic, shape: chassisShape)
-        chassis.physicsBody?.mass = 1_450
+        chassis.physicsBody?.mass = computedPhysics.massKg
         chassis.physicsBody?.friction = 0.85
         chassis.physicsBody?.rollingFriction = 0.02
         chassis.physicsBody?.restitution = 0
@@ -85,16 +93,16 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
             chassis.addChildNode(wheelNode)
             let wheel = SCNPhysicsVehicleWheel(node: wheelNode)
             wheel.connectionPosition = SCNVector3(
-                side * 0.72,
+                side * computedPhysics.trackHalfWidth,
                 -0.16,
-                front ? 1.28 : -1.24
+                front ? computedPhysics.frontAxleZ : computedPhysics.rearAxleZ
             )
-            wheel.radius = 0.36
-            wheel.suspensionStiffness = 55
-            wheel.suspensionCompression = 4.4
-            wheel.suspensionDamping = 5.2
-            wheel.maximumSuspensionTravel = 0.28
-            wheel.frictionSlip = 1.65
+            wheel.radius = computedPhysics.wheelRadius
+            wheel.suspensionStiffness = computedPhysics.suspensionStiffness
+            wheel.suspensionCompression = computedPhysics.suspensionCompression
+            wheel.suspensionDamping = computedPhysics.suspensionDamping
+            wheel.maximumSuspensionTravel = computedPhysics.maxSuspensionTravel
+            wheel.frictionSlip = computedPhysics.frictionSlip
             wheel.maximumSuspensionForce = 10_000
             return wheel
         }
@@ -115,12 +123,12 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
         let currentControls = controls
         inputLock.unlock()
 
-        let steeringAngle = CGFloat(currentControls.steering * 0.42)
+        let steeringAngle = CGFloat(currentControls.steering * physics.maxSteeringAngleRad)
         vehicle.setSteeringAngle(steeringAngle, forWheelAt: 0)
         vehicle.setSteeringAngle(steeringAngle, forWheelAt: 1)
 
-        let engineForce: CGFloat = currentControls.throttle && !currentControls.brake ? 3_600 : 0
-        let brakingForce: CGFloat = currentControls.brake ? 3_200 : 0
+        let engineForce: CGFloat = currentControls.throttle && !currentControls.brake ? physics.engineForce : 0
+        let brakingForce: CGFloat = currentControls.brake ? physics.brakingForce : 0
         for wheelIndex in 0..<4 {
             vehicle.applyBrakingForce(brakingForce, forWheelAt: wheelIndex)
         }
@@ -129,19 +137,33 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
 
         updateCamera()
 
-        if time - lastSaveTime >= 2.0 {
+        if time - lastSaveTime >= 3.0 {
             lastSaveTime = time
-            saveCurrentTransform()
+            saveCurrentTransformAsync()
         }
     }
 
     func saveCurrentTransform() {
-        persistenceLock.lock()
-        defer { persistenceLock.unlock() }
         let transform = SavedVehicleTransform(
             position: chassis.presentation.position,
             yaw: chassis.presentation.eulerAngles.y
         )
+        persistTransform(transform)
+    }
+
+    private func saveCurrentTransformAsync() {
+        let transform = SavedVehicleTransform(
+            position: chassis.presentation.position,
+            yaw: chassis.presentation.eulerAngles.y
+        )
+        saveQueue.async { [weak self] in
+            self?.persistTransform(transform)
+        }
+    }
+
+    private func persistTransform(_ transform: SavedVehicleTransform) {
+        persistenceLock.lock()
+        defer { persistenceLock.unlock() }
         do {
             try saveStore.save(vehicleID: vehicleID, transform: transform)
             hasReportedSaveError = false

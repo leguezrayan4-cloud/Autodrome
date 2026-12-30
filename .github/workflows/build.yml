@@ -4,9 +4,11 @@ name: Build AUTODROME iOS
   push:
     branches:
       - main
+
   pull_request:
     branches:
       - main
+
   workflow_dispatch:
 
 jobs:
@@ -19,81 +21,78 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check Xcode
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          sw_vers
 
       - name: Install XcodeGen
-        if: ${{ hashFiles('project.yml') != '' }}
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Create Xcode project configuration
+        run: |
+          cat > project.yml <<'YAML'
+          name: AUTODROME
+
+          options:
+            bundleIdPrefix: com.autodrome
+            deploymentTarget:
+              iOS: "16.0"
+
+          targets:
+            AUTODROME:
+              type: application
+              platform: iOS
+
+              sources:
+                - path: App
+                - path: Core
+                - path: LaunchSequence
+                - path: Supporting
+
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.autodrome.ios
+                  PRODUCT_NAME: AUTODROME
+                  IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  GENERATE_INFOPLIST_FILE: YES
+                  CODE_SIGNING_ALLOWED: NO
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+          YAML
+
+          echo "Configuration Xcode créée."
 
       - name: Generate Xcode project
         run: |
-          if [ -f project.yml ]; then
-            xcodegen generate
-          fi
+          xcodegen generate
 
-      - name: Find Xcode project
-        id: project
-        shell: bash
-        run: |
-          PROJECT=$(find . -maxdepth 4 -name "*.xcodeproj" -print -quit)
-          WORKSPACE=$(find . -maxdepth 4 -name "*.xcworkspace" -print -quit)
-
-          if [ -n "$WORKSPACE" ]; then
-            echo "type=workspace" >> "$GITHUB_OUTPUT"
-            echo "path=$WORKSPACE" >> "$GITHUB_OUTPUT"
-          elif [ -n "$PROJECT" ]; then
-            echo "type=project" >> "$GITHUB_OUTPUT"
-            echo "path=$PROJECT" >> "$GITHUB_OUTPUT"
-          else
-            echo "Aucun projet Xcode trouvé."
+          if [ ! -d "AUTODROME.xcodeproj" ]; then
+            echo "Échec de la génération du projet Xcode."
             exit 1
           fi
 
-      - name: Detect scheme
-        id: scheme
-        shell: bash
+          echo "Projet AUTODROME.xcodeproj créé."
+
+      - name: Verify project and scheme
         run: |
-          if [ "${{ steps.project.outputs.type }}" = "workspace" ]; then
-            xcodebuild -list -json \
-              -workspace "${{ steps.project.outputs.path }}" > schemes.json
-          else
-            xcodebuild -list -json \
-              -project "${{ steps.project.outputs.path }}" > schemes.json
-          fi
-
-          SCHEME=$(python3 -c '
-          import json
-          d = json.load(open("schemes.json"))
-          key = "workspace" if "workspace" in d else "project"
-          schemes = d[key].get("schemes", [])
-          if not schemes:
-              raise SystemExit("Aucun scheme partagé trouvé.")
-          print(schemes[0])
-          ')
-
-          echo "name=$SCHEME" >> "$GITHUB_OUTPUT"
+          xcodebuild -list -project AUTODROME.xcodeproj
 
       - name: Build AUTODROME
         run: |
-          if [ "${{ steps.project.outputs.type }}" = "workspace" ]; then
-            xcodebuild \
-              -workspace "${{ steps.project.outputs.path }}" \
-              -scheme "${{ steps.scheme.outputs.name }}" \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              build
-          else
-            xcodebuild \
-              -project "${{ steps.project.outputs.path }}" \
-              -scheme "${{ steps.scheme.outputs.name }}" \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              build
-          fi
+          xcodebuild \
+            -project AUTODROME.xcodeproj \
+            -scheme AUTODROME \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
 
       - name: Create unsigned IPA
         run: |
@@ -101,13 +100,16 @@ jobs:
             -maxdepth 1 -name "*.app" -print -quit)
 
           if [ -z "$APP" ]; then
-            echo "Application .app introuvable."
+            echo "Application AUTODROME introuvable."
             exit 1
           fi
 
           mkdir -p Payload
           cp -R "$APP" Payload/
+
           zip -r AUTODROME.ipa Payload
+
+          echo "IPA AUTODROME créé avec succès."
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

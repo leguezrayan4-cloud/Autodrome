@@ -42,9 +42,9 @@ workflows:
                 - path: LaunchSequence
                 - path: MainMenu
                 - path: Supporting
-
-              resources:
                 - path: Resources/Vehicles
+                  type: folder
+                  buildPhase: resources
 
               settings:
                 base:

@@ -11,10 +11,15 @@ name: Build AUTODROME iOS
 
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build unsigned iOS IPA
     runs-on: macos-26
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -118,3 +123,99 @@ jobs:
           name: AUTODROME-unsigned-IPA
           path: AUTODROME.ipa
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: success() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download unsigned IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: AUTODROME-unsigned-IPA
+          path: release
+
+      - name: Create or reuse GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ipa="release/AUTODROME.ipa"
+          if [[ ! -s "$ipa" ]]; then
+            echo "AUTODROME.ipa is missing or empty." >&2
+            exit 1
+          fi
+
+          find_tag_for_commit() {
+            local tag
+            while IFS= read -r tag; do
+              if [[ "$(git rev-list -n 1 "$tag")" == "$GITHUB_SHA" ]]; then
+                printf '%s\n' "$tag"
+                return 0
+              fi
+            done < <(git tag --list 'v[0-9]*' --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+            return 1
+          }
+
+          next_release_tag() {
+            local latest_tag major minor patch
+            latest_tag="$(git tag --list 'v[0-9]*' --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p' || true)"
+            if [[ -z "$latest_tag" ]]; then
+              printf 'v1.0.0\n'
+              return
+            fi
+
+            IFS=. read -r major minor patch <<< "${latest_tag#v}"
+            printf 'v%s.%s.%s\n' "$major" "$minor" "$((patch + 1))"
+          }
+
+          notes="$(printf 'Build number: %s\nCommit: %s\n' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA")"
+
+          for attempt in {1..10}; do
+            git fetch --force --tags origin
+
+            if tag="$(find_tag_for_commit)"; then
+              if assets="$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+                if printf '%s\n' "$assets" | grep -Fxq 'AUTODROME.ipa'; then
+                  echo "Release $tag already contains this commit and IPA; skipping duplicate."
+                  exit 0
+                fi
+                gh release upload "$tag" "$ipa"
+                echo "Uploaded missing AUTODROME.ipa to existing release $tag."
+                exit 0
+              fi
+            else
+              tag="$(next_release_tag)"
+            fi
+
+            if gh release create "$tag" "$ipa" \
+              --target "$GITHUB_SHA" \
+              --title "AUTODROME $tag" \
+              --notes "$notes"; then
+              echo "Published AUTODROME $tag for build $GITHUB_RUN_NUMBER ($GITHUB_SHA)."
+              exit 0
+            fi
+
+            git fetch --force --tags origin
+            if ! git show-ref --verify --quiet "refs/tags/$tag"; then
+              echo "Release creation failed and no competing tag $tag exists." >&2
+              exit 1
+            fi
+
+            echo "Tag $tag was claimed concurrently; retrying with the latest version."
+            sleep 2
+          done
+
+          echo "Could not publish a release after 10 tag-conflict retries." >&2
+          exit 1

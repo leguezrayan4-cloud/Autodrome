@@ -128,7 +128,10 @@ enum CameraShotPlanner {
         }
 
         let center = SCNVector3((minX + maxX) / 2, 0, (minZ + maxZ) / 2)
-        let radius = max(maxX - center.x, maxZ - center.z, center.x - minX, center.z - minZ)
+        let radius = max(
+            max(maxX - center.x, maxZ - center.z),
+            max(center.x - minX, center.z - minZ)
+        )
         return WorldBounds(center: center, horizontalRadius: radius, height: maxHeight)
     }
 }

@@ -1,42 +1,65 @@
 import SceneKit
 
-/// Drives the camera through a fixed sequence of cinematic shots:
-/// front three-quarter, side profile, a close-up on bodywork, a rear
-/// shot, then a final establishing shot — all expressed as
-/// `SCNAction`s so the scene animates itself once attached. No
-/// per-frame game-loop code is needed for Step 1.
+/// Drives the camera through the intro sequence: an opening wide shot
+/// of the whole line-up, a three-quarter approach and close-up for
+/// each of the three signature cars (in order), then a closing wide
+/// shot before the logo appears.
+///
+/// Every position comes from `CameraShotPlanner`, which measures each
+/// car's real bounding box — so the sequence automatically adapts to
+/// each model's actual size and never clips into the bodywork, and
+/// swapping in real USDZ models later needs no change here at all.
 enum CameraCinematicsController {
-    static func run(on cameraNode: SCNNode, totalDuration: Double) {
-        let shots = buildShots(totalDuration: totalDuration)
-        let actions = shots.map { shot -> SCNAction in
-            let move = SCNAction.move(to: shot.position, duration: shot.duration)
+    static func run(aroundCars cars: [SCNNode], cameraNode: SCNNode, totalDuration: Double) {
+        guard !cars.isEmpty else { return }
+
+        let combined = CameraShotPlanner.combinedBounds(of: cars)
+
+        var weightedShots: [(shot: CameraShotPlanner.Shot, weight: Double)] = []
+
+        // Opening wide shot: the whole line-up.
+        weightedShots.append((
+            CameraShotPlanner.Shot(
+                position: SCNVector3(
+                    combined.center.x - combined.horizontalRadius * 0.3,
+                    combined.center.y + combined.height * 1.1,
+                    combined.center.z + combined.horizontalRadius * 2.1
+                ),
+                lookAt: combined.center
+            ),
+            1.3
+        ))
+
+        // Two hero shots per car, in the fixed display order.
+        for car in cars {
+            let hero = CameraShotPlanner.twoHeroShots(around: car)
+            weightedShots.append((hero.threeQuarter, 1.0))
+            weightedShots.append((hero.closeUp, 0.8))
+        }
+
+        // Closing wide shot before the logo reveal.
+        weightedShots.append((
+            CameraShotPlanner.Shot(
+                position: SCNVector3(
+                    combined.center.x + combined.horizontalRadius * 0.4,
+                    combined.center.y + combined.height * 1.6,
+                    combined.center.z - combined.horizontalRadius * 2.3
+                ),
+                lookAt: combined.center
+            ),
+            1.2
+        ))
+
+        let totalWeight = weightedShots.reduce(0.0) { $0 + $1.weight }
+        let actions: [SCNAction] = weightedShots.map { entry in
+            let duration = totalDuration * (entry.weight / totalWeight)
+            let move = SCNAction.move(to: entry.shot.position, duration: duration)
             move.timingMode = .easeInEaseOut
-            let look = lookAtAction(target: shot.lookAt, duration: shot.duration)
+            let look = lookAtAction(target: entry.shot.lookAt, duration: duration)
             return SCNAction.group([move, look])
         }
 
         cameraNode.runAction(SCNAction.sequence(actions))
-    }
-
-    private struct Shot {
-        let position: SCNVector3
-        let lookAt: SCNVector3
-        let duration: TimeInterval
-    }
-
-    private static func buildShots(totalDuration: Double) -> [Shot] {
-        // Five shots sharing the total intro duration:
-        // 1. Front three-quarter   2. Side profile
-        // 3. Close-up on bodywork  4. Rear shot
-        // 5. Final wide shot
-        let perShot = totalDuration / 5.0
-        return [
-            Shot(position: SCNVector3(0, 1.6, 9), lookAt: SCNVector3(0, 0.6, 0), duration: perShot),
-            Shot(position: SCNVector3(-5, 1.1, 2), lookAt: SCNVector3(-3.2, 0.5, 0), duration: perShot),
-            Shot(position: SCNVector3(0.3, 0.6, -2.4), lookAt: SCNVector3(0, 0.55, -1.2), duration: perShot),
-            Shot(position: SCNVector3(5.6, 0.9, 3.5), lookAt: SCNVector3(3.4, 0.5, 0.4), duration: perShot),
-            Shot(position: SCNVector3(2, 1.3, -6), lookAt: SCNVector3(0, 0.5, 0), duration: perShot)
-        ]
     }
 
     private static func lookAtAction(target: SCNVector3, duration: TimeInterval) -> SCNAction {

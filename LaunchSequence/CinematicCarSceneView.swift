@@ -4,7 +4,7 @@ import UIKit
 
 /// Bridges the SceneKit cinematic scene into SwiftUI. The scene
 /// animates itself via SCNActions once attached, so this view stays
-/// purely declarative — no per-frame driving code needed for Step 1.
+/// purely declarative — no per-frame driving code needed.
 struct CinematicCarSceneView: UIViewRepresentable {
     let duration: Double
 
@@ -13,23 +13,27 @@ struct CinematicCarSceneView: UIViewRepresentable {
         view.backgroundColor = .black
         view.antialiasingMode = .multisampling4X
 
-        let scene = CinematicSceneBuilder.buildScene()
-        view.scene = scene
-        view.pointOfView = scene.rootNode.childNode(
+        let built = CinematicSceneBuilder.buildScene()
+        view.scene = built.scene
+        view.pointOfView = built.scene.rootNode.childNode(
             withName: CinematicSceneBuilder.cameraNodeName,
             recursively: true
         )
         view.isPlaying = true
 
         if let cameraNode = view.pointOfView {
-            CameraCinematicsController.run(on: cameraNode, totalDuration: duration)
+            CameraCinematicsController.run(
+                aroundCars: built.cars,
+                cameraNode: cameraNode,
+                totalDuration: duration
+            )
         }
 
         return view
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
-        // Intentionally empty for Step 1: the intro is a fixed,
-        // self-playing sequence with no external state to push in.
+        // Intentionally empty: the intro is a fixed, self-playing
+        // sequence with no external state to push in.
     }
 }

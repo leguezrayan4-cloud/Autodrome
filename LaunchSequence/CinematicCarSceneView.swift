@@ -69,4 +69,12 @@ struct CinematicCarSceneView: UIViewRepresentable {
         // Intentionally empty: the intro is a fixed, self-playing
         // sequence with no external state to push in.
     }
+
+    /// Arrête explicitement le rendu dès que la cinématique est retirée de
+    /// la hiérarchie SwiftUI (passage au menu principal), plutôt que de
+    /// compter uniquement sur la désallocation de la vue.
+    static func dismantleUIView(_ uiView: SCNView, coordinator: ()) {
+        uiView.isPlaying = false
+        uiView.scene = nil
+    }
 }

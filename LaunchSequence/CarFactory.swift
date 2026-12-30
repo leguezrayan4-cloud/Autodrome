@@ -34,28 +34,34 @@ enum CarFactory {
         }
     }
 
+    /// Construit (ou récupère depuis le cache partagé) le nœud 3D complet
+    /// d'une voiture, prêt à être ajouté à une scène.
+    ///
+    /// Le décodage effectif du fichier USDZ ne se produit qu'une seule fois
+    /// par modèle pour toute la durée de vie de l'application : les appels
+    /// suivants, y compris depuis d'autres sections (menu, showroom, garage,
+    /// lobby, conduite, miniatures), réutilisent le nœud déjà importé via
+    /// `VehicleModelCache` et se contentent d'un clone léger + d'un calcul
+    /// de transform, ce qui est très peu coûteux.
+    ///
+    /// Peut être appelée depuis le thread principal ou depuis un thread
+    /// secondaire : elle ne touche jamais une scène déjà affichée par un
+    /// `SCNView` en cours de rendu, elle ne fait que construire un nœud
+    /// détaché que l'appelant est libre d'attacher ensuite où il le souhaite.
     static func makeCar(for definition: CarDefinition) throws -> SCNNode {
         let filename = definition.modelResourceName
-        guard let url = Bundle.main.url(
-            forResource: filename,
-            withExtension: "usdz",
-            subdirectory: "Vehicles"
-        ) ?? Bundle.main.url(
-            forResource: filename,
-            withExtension: "usdz",
-            subdirectory: "Resources/Vehicles"
-        ) ?? Bundle.main.url(forResource: filename, withExtension: "usdz") else {
-            throw ModelError.missingResource(filename)
-        }
 
-        let importedScene: SCNScene
+        let modelRoot: SCNNode
         do {
-            importedScene = try SCNScene(url: url, options: nil)
+            modelRoot = try VehicleModelCache.shared.templateClone(filename: filename) { name in
+                try loadImportedRoot(filename: name)
+            }
+        } catch let error as ModelError {
+            throw error
         } catch {
             throw ModelError.unreadableResource(filename, error.localizedDescription)
         }
 
-        let modelRoot = importedScene.rootNode.clone()
         let model = SCNNode()
         model.addChildNode(modelRoot)
 
@@ -88,6 +94,39 @@ enum CarFactory {
         car.name = definition.id
         car.addChildNode(model)
         return car
+    }
+
+    /// Lecture + décodage effectifs d'un fichier USDZ depuis le bundle.
+    ///
+    /// C'est la seule fonction de ce fichier qui touche réellement le disque
+    /// et le décodeur USDZ ; elle est volontairement isolée pour n'être
+    /// invoquée qu'une fois par modèle, via `VehicleModelCache`. Peut être
+    /// appelée en toute sécurité depuis un thread secondaire : elle ne crée
+    /// qu'un graphe de nœuds détaché, jamais attaché à un `SCNView` actif.
+    private static func loadImportedRoot(filename: String) throws -> SCNNode {
+        guard let url = Bundle.main.url(
+            forResource: filename,
+            withExtension: "usdz",
+            subdirectory: "Vehicles"
+        ) ?? Bundle.main.url(
+            forResource: filename,
+            withExtension: "usdz",
+            subdirectory: "Resources/Vehicles"
+        ) ?? Bundle.main.url(forResource: filename, withExtension: "usdz") else {
+            throw ModelError.missingResource(filename)
+        }
+
+        let importedScene: SCNScene
+        do {
+            importedScene = try SCNScene(url: url, options: nil)
+        } catch {
+            throw ModelError.unreadableResource(filename, error.localizedDescription)
+        }
+
+        // Le nœud stocké dans le cache est un clone détaché de la scène
+        // importée : il ne retient pas la SCNScene temporaire ni ses
+        // ressources de chargement, uniquement la géométrie utile.
+        return importedScene.rootNode.clone()
     }
 
     private static func bounds(of root: SCNNode) -> Bounds? {

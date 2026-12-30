@@ -15,7 +15,7 @@ struct GameSettingsView: View {
             .navigationTitle("Paramètres")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Fermer") {
                         dismiss()
                     }

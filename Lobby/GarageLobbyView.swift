@@ -7,7 +7,10 @@ import SwiftUI
 /// et les interactions mécaniques réelles sur le véhicule actif.
 struct GarageLobbyView: View {
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var selectionCoordinator = GarageSelectionCoordinator()
+    // Même source de vérité que le menu principal : évite les instances
+    // concurrentes et toute incohérence de sélection, d'emplacement ou de
+    // position de caméra entre les deux sections (voir Étape 3, §5).
+    @ObservedObject private var selectionCoordinator = GarageSelectionCoordinator.shared
     @StateObject private var showroomController = VehicleShowroomController()
 
     @State private var activeViewpoint: ShowroomViewpoint = .hero

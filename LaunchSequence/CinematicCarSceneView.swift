@@ -7,26 +7,45 @@ import UIKit
 /// purely declarative — no per-frame driving code needed.
 struct CinematicCarSceneView: UIViewRepresentable {
     let duration: Double
+    let onError: (String) -> Void
+
+    private enum PresentationError: LocalizedError {
+        case missingCamera
+
+        var errorDescription: String? {
+            "La caméra de la cinématique est absente de la scène."
+        }
+    }
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
         view.backgroundColor = .black
-        view.antialiasingMode = .multisampling4X
-
-        let built = CinematicSceneBuilder.buildScene()
-        view.scene = built.scene
-        view.pointOfView = built.scene.rootNode.childNode(
-            withName: CinematicSceneBuilder.cameraNodeName,
-            recursively: true
-        )
+        view.antialiasingMode = .multisampling2X
+        view.preferredFramesPerSecond = 60
         view.isPlaying = true
 
-        if let cameraNode = view.pointOfView {
-            CameraCinematicsController.run(
+        do {
+            let built = try CinematicSceneBuilder.buildScene()
+            guard let cameraNode = built.scene.rootNode.childNode(
+                withName: CinematicSceneBuilder.cameraNodeName,
+                recursively: true
+            ) else {
+                throw PresentationError.missingCamera
+            }
+
+            view.scene = built.scene
+            view.pointOfView = cameraNode
+            try CameraCinematicsController.run(
                 aroundCars: built.cars,
                 cameraNode: cameraNode,
                 totalDuration: duration
             )
+        } catch {
+            view.scene = SCNScene()
+            let onError = onError
+            DispatchQueue.main.async {
+                onError(error.localizedDescription)
+            }
         }
 
         return view

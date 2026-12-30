@@ -58,6 +58,9 @@ jobs:
                 - path: LaunchSequence
                 - path: MainMenu
                 - path: Supporting
+                - path: Resources/Vehicles
+                  type: folder
+                  buildPhase: resources
 
               settings:
                 base:
@@ -99,6 +102,27 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             build
+
+      - name: Verify vehicle models in app bundle
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name "*.app" -print -quit)
+
+          if [ -z "$APP" ]; then
+            echo "Application AUTODROME introuvable."
+            exit 1
+          fi
+
+          for MODEL in \
+            2019_Chevrolet_Corvette_C8_Stingray.usdz \
+            lexus_lfa_patrol.usdz \
+            mclaren_solus_gt.usdz \
+            ATTRIBUTIONS.md; do
+            if ! find "$APP" -name "$MODEL" -print -quit | grep -q .; then
+              echo "Ressource de cinématique absente de l'application : $MODEL"
+              exit 1
+            fi
+          done
 
       - name: Create unsigned IPA
         run: |

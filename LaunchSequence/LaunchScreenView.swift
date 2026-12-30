@@ -9,6 +9,7 @@ struct LaunchScreenView: View {
     @State private var showLogo = false
     @State private var logoGlow = false
     @State private var fadeOutEverything = false
+    @State private var cinematicError: String?
 
     // Tunable timings (seconds). Total runtime ≈ 8.3s, inside the
     // requested 6–10s window.
@@ -19,18 +20,25 @@ struct LaunchScreenView: View {
 
     var body: some View {
         ZStack {
-            CinematicCarSceneView(duration: cinematicDuration)
+            CinematicCarSceneView(duration: cinematicDuration) { error in
+                cinematicError = error
+            }
                 .ignoresSafeArea()
 
-            if showLogo {
+            if showLogo && cinematicError == nil {
                 LogoRevealView(glow: logoGlow)
                     .transition(.opacity)
             }
 
-            Color.black
-                .opacity(fadeOutEverything ? 1 : 0)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            if cinematicError == nil {
+                Color.black
+                    .opacity(fadeOutEverything ? 1 : 0)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            } else if let cinematicError {
+                loadErrorView(cinematicError)
+                    .transition(.opacity)
+            }
         }
         .onAppear(perform: scheduleSequence)
     }
@@ -47,6 +55,7 @@ struct LaunchScreenView: View {
 
         let fadeStart = logoAppearDelay + logoHoldDuration
         DispatchQueue.main.asyncAfter(deadline: .now() + fadeStart) {
+            guard cinematicError == nil else { return }
             withAnimation(.easeIn(duration: fadeOutDuration)) {
                 fadeOutEverything = true
             }
@@ -54,7 +63,23 @@ struct LaunchScreenView: View {
 
         let finish = fadeStart + fadeOutDuration + 0.1
         DispatchQueue.main.asyncAfter(deadline: .now() + finish) {
-            onFinished()
+            if cinematicError == nil {
+                onFinished()
+            }
         }
+    }
+
+    private func loadErrorView(_ error: String) -> some View {
+        VStack(spacing: 12) {
+            Text("Impossible de charger la cinématique")
+                .font(.headline)
+            Text(error)
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+        }
+        .foregroundColor(.white)
+        .padding(24)
+        .background(Color.black.opacity(0.9))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

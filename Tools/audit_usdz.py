@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AUTODROME — Audit technique automatisé et fiabilisé des modèles USDZ (v4).
+AUTODROME — Audit technique automatisé et fiabilisé des modèles USDZ (v4.1).
 
 Analyse les 3 modèles actifs (CC BY 4.0) et les 2 modèles supplémentaires
 compatibles (CC BY 4.0) à l'aide d'OpenUSD (`pxr`) sans jamais modifier les
@@ -288,6 +288,49 @@ def normalize_tex_ref(tex_ref: str, base_dir: str = "") -> str:
     return norm
 
 
+def extract_asset_path_info(val: Any, base_dir: str = "") -> Dict[str, Any]:
+    """Analyse un Sdf.AssetPath ou str sans perdre resolvedPath ni masquer les chemins hors conteneur."""
+    raw_path = ""
+    resolved_path = ""
+    if HAS_PXR and isinstance(val, Sdf.AssetPath):
+        raw_path = str(val.path or "")
+        resolved_path = str(val.resolvedPath or "")
+    elif hasattr(val, "path") and hasattr(val, "resolvedPath"):
+        raw_path = str(getattr(val, "path") or "")
+        resolved_path = str(getattr(val, "resolvedPath") or "")
+    elif val is not None:
+        raw_path = str(val)
+
+    chosen = raw_path if raw_path else resolved_path
+    unix_chosen = chosen.replace("\\", "/")
+    is_absolute = unix_chosen.startswith("/") or bool(re.match(r"^[A-Za-z]:/", unix_chosen))
+    joined = unix_chosen
+    if base_dir and unix_chosen and not is_absolute:
+        joined = posixpath.join(base_dir.replace("\\", "/"), unix_chosen)
+    norm_check = posixpath.normpath(joined) if joined else ""
+    escapes_container = (
+        norm_check == ".."
+        or norm_check.startswith("../")
+        or "/../" in f"/{norm_check}/"
+    )
+    if not chosen:
+        status = "vide"
+    elif is_absolute:
+        status = "chemin_absolu_suspect"
+    elif escapes_container:
+        status = "sort_du_conteneur_usdz"
+    else:
+        status = "relatif_valide_syntaxe"
+    return {
+        "raw_path": raw_path,
+        "resolved_path": resolved_path,
+        "normalized_path": normalize_tex_ref(chosen, base_dir) if chosen and not escapes_container and not is_absolute else norm_check,
+        "is_absolute": is_absolute,
+        "escapes_container": escapes_container,
+        "resolution_status": status,
+    }
+
+
 def is_descendant_of(child_path: str, parent_path: str) -> bool:
     if not parent_path or parent_path == "/":
         return True
@@ -341,14 +384,31 @@ def inspect_container(usdz_path: Path) -> Dict[str, Any]:
         "other_entries": [],
         "container_warnings": [],
         "container_errors": [],
+        "checks_not_performed": [],
+        "alignment_64_ok": None,
+        "misaligned_entries": [],
     }
+    if not HAS_PIL:
+        info["checks_not_performed"].append("Lecture des dimensions/intégrité des images (Pillow absent).")
+    info["checks_not_performed"].append("Validation officielle Apple usdchecker (non invoquée par ce script).")
     try:
+        raw_bytes = usdz_path.read_bytes()
         with zipfile.ZipFile(usdz_path, "r") as zf:
             info["zip_valid"] = True
             infolist = zf.infolist()
             info["zip_entry_count"] = len(infolist)
             by_basename: Dict[str, List[str]] = defaultdict(list)
             for idx, entry in enumerate(infolist):
+                # Vérification d'alignement 64 octets du payload ZIP (spécification USDZ)
+                hdr_off = entry.header_offset
+                if hdr_off + 30 <= len(raw_bytes):
+                    fname_len = int.from_bytes(raw_bytes[hdr_off + 26 : hdr_off + 28], "little")
+                    extra_len = int.from_bytes(raw_bytes[hdr_off + 28 : hdr_off + 30], "little")
+                    data_off = hdr_off + 30 + fname_len + extra_len
+                    if data_off % 64 != 0:
+                        info["misaligned_entries"].append(
+                            {"name": entry.filename, "data_offset": data_off, "mod_64": data_off % 64}
+                        )
                 lower = entry.filename.lower()
                 if entry.compress_type != 0:
                     info["container_warnings"].append(
@@ -413,12 +473,20 @@ def inspect_container(usdz_path: Path) -> Dict[str, Any]:
             info["texture_basename_collisions"] = {
                 bn: paths for bn, paths in by_basename.items() if len(paths) > 1
             }
+            info["alignment_64_ok"] = len(info["misaligned_entries"]) == 0
+            if info["misaligned_entries"]:
+                info["container_warnings"].append(
+                    f"{len(info['misaligned_entries'])} entrée(s) non alignée(s) sur 64 octets (exigence USDZ)."
+                )
             if not info["usd_layers"]:
                 info["container_errors"].append("Aucune couche USD (.usd/.usda/.usdc) trouvée dans le conteneur USDZ.")
-            elif info["usd_layers"][0]["index"] != 0:
-                info["container_warnings"].append(
-                    "La première entrée du conteneur USDZ n'est pas le fichier USD principal."
-                )
+            else:
+                if info["usd_layers"][0]["index"] != 0:
+                    info["container_warnings"].append(
+                        "La première entrée du conteneur USDZ n'est pas le fichier USD principal."
+                    )
+                if info["usd_layers"][0]["size_bytes"] == 0:
+                    info["container_errors"].append("La couche USD principale est vide (0 octet).")
     except zipfile.BadZipFile as exc:
         info["container_errors"].append(f"Archive USDZ invalide : {exc}")
     except Exception as exc:
@@ -690,14 +758,24 @@ def decompose_rows_3x3(rows: List[List[float]], translation: Optional[List[float
     min_s = min(sx, sy, sz)
     max_s = max(sx, sy, sz)
     is_non_uniform = (min_s > 1e-8 and (max_s / min_s) > 1.01) or (min_s <= 1e-8 and max_s > 1e-8)
+    has_odd_negative_scale = det < -1e-8
+    decomposition_exact = (not has_shear) and (not has_odd_negative_scale)
+    note = (
+        "Décomposition exacte non garantie (cisaillement ou réflexion/échelle négative présente). "
+        "Note : un nombre pair d'axes négatifs produit det > 0 et peut se confondre avec une rotation de 180°."
+        if not decomposition_exact
+        else "Base orthogonale directe (déterminant positif sans cisaillement) ; échelles négatives paires indiscernables d'une rotation 180° sans historique des xformOps."
+    )
     return {
         "world_translation": round_list(translation, 4) if translation is not None else None,
         "world_scale_axes": [round(sx, 6), round(sy, 6), round(sz, 6)],
         "determinant_3x3": round(det, 6),
         "is_non_uniform_scale": is_non_uniform,
-        "has_negative_scale": det < -1e-8,
+        "has_negative_scale": has_odd_negative_scale,
         "has_shear": has_shear,
         "has_rotation": has_rotation,
+        "decomposition_exact": decomposition_exact,
+        "decomposition_note": note,
     }
 
 
@@ -1060,22 +1138,24 @@ def analyze_orientation_clues(
     return clues
 
 
-def inspect_animations(stage: Any) -> Dict[str, Any]:
+def inspect_animations(stage: Any, display_limit: int = 50) -> Dict[str, Any]:
     animated_attrs: List[Dict[str, Any]] = []
+    total_animated_attributes = 0
     total_samples = 0
     min_t: Optional[float] = None
     max_t: Optional[float] = None
     for prim in stage.Traverse():
         for attr in prim.GetAttributes():
-            n = attr.GetNumTimeSamples()
+            n = int(attr.GetNumTimeSamples())
             if n > 0:
-                samples = attr.GetTimeSamples()
+                total_animated_attributes += 1
                 total_samples += n
+                samples = attr.GetTimeSamples()
                 if samples:
                     lo, hi = float(min(samples)), float(max(samples))
                     min_t = lo if min_t is None else min(min_t, lo)
                     max_t = hi if max_t is None else max(max_t, hi)
-                if len(animated_attrs) < 50:
+                if len(animated_attrs) < display_limit:
                     animated_attrs.append(
                         {
                             "path": str(attr.GetPath()),
@@ -1085,7 +1165,9 @@ def inspect_animations(stage: Any) -> Dict[str, Any]:
                     )
     return {
         "stage_has_authored_time_code_range": bool(stage.HasAuthoredTimeCodeRange()),
-        "animated_attribute_count": len(animated_attrs) if total_samples == 0 else max(len(animated_attrs), 1),
+        "animated_attribute_count": total_animated_attributes,
+        "animated_attributes_display_limit": display_limit,
+        "animated_attributes_truncated": total_animated_attributes > len(animated_attrs),
         "total_time_samples": total_samples,
         "time_range": [min_t, max_t] if min_t is not None and max_t is not None else None,
         "animated_attributes": animated_attrs,
@@ -1093,28 +1175,45 @@ def inspect_animations(stage: Any) -> Dict[str, Any]:
     }
 
 
-def evaluate_dimension_confidence(dims_m: Optional[List[float]], up_axis: str, has_parasites: bool) -> Dict[str, Any]:
+def evaluate_dimension_confidence(
+    dims_m: Optional[List[float]],
+    up_axis: str,
+    parasitic_candidates: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     if not dims_m:
-        return {"level": "indéterminée", "reason": "Boîte englobante non calculable."}
+        return {"level": "indéterminée", "reason": "Boîte englobante non calculable.", "factors": []}
     up_idx = 1 if up_axis.upper() == "Y" else 2
     horiz = [dims_m[i] for i in range(3) if i != up_idx]
     length = max(horiz)
     width = min(horiz)
     height = dims_m[up_idx]
     plausible = (2.5 <= length <= 6.5) and (1.2 <= width <= 2.8) and (0.6 <= height <= 2.4)
-    if plausible and not has_parasites:
+
+    cands = parasitic_candidates or []
+    high_c = sum(1 for c in cands if c.get("confidence") == "élevée")
+    med_c = sum(1 for c in cands if c.get("confidence") == "moyenne")
+    low_c = sum(1 for c in cands if c.get("confidence") == "faible")
+
+    factors = [
+        f"plausible_auto={plausible} ({length:.2f}×{width:.2f}×{height:.2f} m)",
+        f"parasites_elevés={high_c}, moyens={med_c}, faibles={low_c} (les faibles ne réduisent pas la confiance)",
+    ]
+    if not plausible:
         return {
-            "level": "élevé",
-            "reason": f"Dimensions plausibles ({length:.2f}×{width:.2f}×{height:.2f} m), aucun parasite détecté.",
+            "level": "faible",
+            "reason": f"Dimensions hors plage automobile usuelle ({length:.2f}×{width:.2f}×{height:.2f} m).",
+            "factors": factors,
         }
-    if plausible and has_parasites:
+    if high_c > 0 or med_c > 0:
         return {
             "level": "moyen",
-            "reason": f"Dimensions plausibles ({length:.2f}×{width:.2f}×{height:.2f} m), mais objets parasites candidats présents.",
+            "reason": f"Dimensions plausibles ({length:.2f}×{width:.2f}×{height:.2f} m), avec {high_c} parasite(s) élevé(s) et {med_c} moyen(s) à vérifier.",
+            "factors": factors,
         }
     return {
-        "level": "faible",
-        "reason": f"Dimensions hors plage automobile usuelle ({length:.2f}×{width:.2f}×{height:.2f} m).",
+        "level": "élevé",
+        "reason": f"Dimensions plausibles ({length:.2f}×{width:.2f}×{height:.2f} m), aucun parasite moyen/élevé.",
+        "factors": factors,
     }
 
 
@@ -1287,7 +1386,7 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
     orientation_clues = analyze_orientation_clues(dims_filtered_m or dims_all_meshes_m, up_axis, automotive_parts, top_level_transforms)
     animations = inspect_animations(stage)
     dim_confidence = evaluate_dimension_confidence(
-        dims_filtered_m or dims_all_meshes_m, up_axis, bool(parasitic_candidates)
+        dims_filtered_m or dims_all_meshes_m, up_axis, parasitic_candidates
     )
 
     # Anomalies confirmées / probables / vérifications visuelles
@@ -1405,7 +1504,7 @@ def inspect_stage_pxr(usdz_path: Path, container_info: Dict[str, Any]) -> Dict[s
 
 def render_markdown_report(report: Dict[str, Any]) -> str:
     lines: List[str] = []
-    lines.append("# AUTODROME — Audit technique fiabilisé des modèles USDZ (v4)")
+    lines.append("# AUTODROME — Audit technique fiabilisé des modèles USDZ (v4.1)")
     lines.append("")
     lines.append(f"- Date (UTC) : `{report['generated_at_utc']}`")
     lines.append(f"- Mode d'exécution : `{report['mode']}`")
@@ -1468,7 +1567,7 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audit technique fiabilisé (v4) des modèles USDZ d'AUTODROME.")
+    parser = argparse.ArgumentParser(description="Audit technique fiabilisé (v4.1) des modèles USDZ d'AUTODROME.")
     parser.add_argument("--repo-root", default=".", help="Racine du dépôt AUTODROME (défaut : .).")
     parser.add_argument("--output-dir", default="audit_output", help="Dossier de sortie.")
     parser.add_argument("--container-only", action="store_true", help="Inspecter uniquement les conteneurs ZIP/USDZ.")
@@ -1494,7 +1593,7 @@ def main() -> int:
 
     summary_counts = {"complet": 0, "partiel": 0, "échoué": 0}
     report: Dict[str, Any] = {
-        "schema_version": 4,
+        "schema_version": "4.1",
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "mode": "container_only" if args.container_only else "openusd_full",
         "pxr_version": pxr_version,
@@ -1549,7 +1648,7 @@ def main() -> int:
     md_path.write_text(render_markdown_report(report), encoding="utf-8")
 
     print(
-        f"Audit v4 terminé ({report['mode']}) — complets={summary_counts['complet']}, "
+        f"Audit v4.1 terminé ({report['mode']}) — complets={summary_counts['complet']}, "
         f"partiels={summary_counts['partiel']}, échoués={summary_counts['échoué']}."
     )
     return 1 if summary_counts["échoué"] > 0 else 0

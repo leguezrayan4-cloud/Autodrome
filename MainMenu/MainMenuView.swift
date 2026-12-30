@@ -5,6 +5,7 @@ import SwiftUI
 /// to replace one tile's destination at a time.
 struct MainMenuView: View {
     @State private var pendingSection: MenuSection?
+    @State private var isSettingsPresented = false
 
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 18)]
 
@@ -19,7 +20,11 @@ struct MainMenuView: View {
                     LazyVGrid(columns: columns, spacing: 18) {
                         ForEach(MenuSection.allCases) { section in
                             MenuTile(section: section) {
-                                pendingSection = section
+                                if section == .settings {
+                                    isSettingsPresented = true
+                                } else {
+                                    pendingSection = section
+                                }
                             }
                         }
                     }
@@ -35,6 +40,9 @@ struct MainMenuView: View {
                 message: Text("Bientôt disponible — cette section sera construite à une prochaine étape."),
                 dismissButton: .default(Text("OK"))
             )
+        }
+        .fullScreenCover(isPresented: $isSettingsPresented) {
+            GameSettingsView()
         }
     }
 

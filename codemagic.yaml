@@ -7,8 +7,6 @@ workflows:
 
     environment:
       xcode: latest
-      vars:
-        APP_NAME: AUTODROME
 
     scripts:
       - name: Check Xcode
@@ -16,7 +14,7 @@ workflows:
           xcodebuild -version
           sw_vers
 
-      - name: Install XcodeGen
+      - name: Install XcodeGen and generate project
         script: |
           if [ -f project.yml ]; then
             brew install xcodegen
@@ -29,11 +27,11 @@ workflows:
           WORKSPACE=$(find . -maxdepth 4 -name "*.xcworkspace" -print -quit)
 
           if [ -n "$WORKSPACE" ]; then
-            echo "PROJECT_TYPE=workspace" >> $CM_ENV
-            echo "PROJECT_PATH=$WORKSPACE" >> $CM_ENV
+            echo "PROJECT_TYPE=workspace" >> "$CM_ENV"
+            echo "PROJECT_PATH=$WORKSPACE" >> "$CM_ENV"
           elif [ -n "$PROJECT" ]; then
-            echo "PROJECT_TYPE=project" >> $CM_ENV
-            echo "PROJECT_PATH=$PROJECT" >> $CM_ENV
+            echo "PROJECT_TYPE=project" >> "$CM_ENV"
+            echo "PROJECT_PATH=$PROJECT" >> "$CM_ENV"
           else
             echo "Aucun projet Xcode trouvé."
             exit 1
@@ -42,22 +40,24 @@ workflows:
       - name: Detect scheme
         script: |
           if [ "$PROJECT_TYPE" = "workspace" ]; then
-            xcodebuild -list -json -workspace "$PROJECT_PATH" > schemes.json
+            xcodebuild -list -json \
+              -workspace "$PROJECT_PATH" > schemes.json
           else
-            xcodebuild -list -json -project "$PROJECT_PATH" > schemes.json
+            xcodebuild -list -json \
+              -project "$PROJECT_PATH" > schemes.json
           fi
 
           SCHEME=$(python3 -c '
           import json
-          d=json.load(open("schemes.json"))
-          key="workspace" if "workspace" in d else "project"
-          schemes=d[key].get("schemes", [])
+          d = json.load(open("schemes.json"))
+          key = "workspace" if "workspace" in d else "project"
+          schemes = d[key].get("schemes", [])
           if not schemes:
               raise SystemExit("Aucun scheme partagé trouvé.")
           print(schemes[0])
           ')
 
-          echo "SCHEME=$SCHEME" >> $CM_ENV
+          echo "SCHEME=$SCHEME" >> "$CM_ENV"
 
       - name: Build AUTODROME
         script: |
@@ -98,10 +98,3 @@ workflows:
     artifacts:
       - AUTODROME.ipa
       - build/Build/Products/Release-iphoneos/*.app
-
-    publishing:
-      email:
-        recipients: []
-        notify:
-          success: false
-          failure: true

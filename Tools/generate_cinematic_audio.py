@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate original, sample-free sound beds for the AUTODROME intro."""
+"""Generate original, sample-free cinematic audio beds for AUTODROME."""
 
 from array import array
 import math
@@ -17,22 +17,28 @@ FRAME_COUNT = round(RATE * DURATION)
 OUTPUT_DIRECTORY = Path(__file__).resolve().parents[1] / "Resources" / "Audio"
 
 
-def eased_value(time, points):
+def smoothstep(time, start, end):
+    if time <= start:
+        return 0.0
+    if time >= end:
+        return 1.0
+    amount = (time - start) / (end - start)
+    return amount * amount * (3.0 - 2.0 * amount)
+
+
+def edge_fade(time, fade_in=0.08, fade_out=0.28):
+    return smoothstep(time, 0.0, fade_in) * smoothstep(DURATION - time, 0.0, fade_out)
+
+
+def sample_rpm(time, points):
     if time <= points[0][0]:
         return points[0][1]
     for (start, start_value), (end, end_value) in zip(points, points[1:]):
         if time <= end:
             amount = (time - start) / (end - start)
-            amount = amount * amount * (3 - 2 * amount)
+            amount = amount * amount * (3.0 - 2.0 * amount)
             return start_value + (end_value - start_value) * amount
     return points[-1][1]
-
-
-def fade(time, start, end):
-    if time <= start or time >= end:
-        return 0.0
-    amount = (time - start) / (end - start)
-    return math.sin(math.pi * amount / 2) ** 2
 
 
 def write_wave(name, channels, sample_at):
@@ -42,209 +48,274 @@ def write_wave(name, channels, sample_at):
         output.setsampwidth(2)
         output.setframerate(RATE)
         frames = array("h")
+        peak = 0.0
+
         for index in range(FRAME_COUNT):
             samples = sample_at(index / RATE)
             if channels == 1:
                 samples = (samples,)
+
             for sample in samples:
-                clipped = max(-0.92, min(0.92, sample))
-                frames.append(round(clipped * 32767))
+                peak = max(peak, abs(sample))
+                # Soft ceiling keeps the iPhone mix below digital saturation.
+                sample = math.tanh(sample * 1.15) / math.tanh(1.15)
+                frames.append(max(-32767, min(32767, round(sample * 32767))))
+
             if len(frames) >= 8192:
-                if frames.itemsize != 2:
-                    raise RuntimeError("Unexpected signed sample width")
                 if sys.byteorder != "little":
                     frames.byteswap()
                 output.writeframes(frames.tobytes())
                 frames = array("h")
+
         if frames:
             if sys.byteorder != "little":
                 frames.byteswap()
             output.writeframes(frames.tobytes())
+
+        print(f"{name}: peak={peak:.3f}")
+
+
+def scaled_rpm(points):
+    return tuple((time * TIME_SCALE, rpm) for time, rpm in points)
 
 
 ENGINE_PROFILES = {
     "corvette_v8_engine.wav": {
         "cylinders": 8,
         "seed": 81,
-        "partials": (1.0, 0.56, 0.34, 0.2, 0.12, 0.08, 0.05, 0.03),
-        "whine": 0.045,
-        "rpm": (
-            (0.0, 0),
-            (0.55, 0),
-            (0.82, 820),
-            (1.42, 820),
-            (1.92, 2500),
-            (2.18, 6100),
-            (2.28, 4300),
-            (2.72, 6200),
-            (3.22, 900),
-            (5.82, 900),
-            (6.16, 2800),
-            (6.45, 3900),
-            (6.83, 950),
-            (8.55, 820),
-            (9.1, 0),
-        ),
-        "starter": 0.2,
+        "character": "deep_v8",
+        "starter": 0.20,
+        "rpm": scaled_rpm((
+            (0.0, 0), (0.55, 0), (0.82, 820), (1.42, 820),
+            (1.92, 2500), (2.18, 6100), (2.28, 4300),
+            (2.72, 6200), (3.22, 900), (5.82, 900),
+            (6.16, 2800), (6.45, 3900), (6.83, 950),
+            (8.55, 820), (9.1, 0),
+        )),
         "pops": (2.28, 2.82, 6.84),
     },
     "lexus_lfa_v10_engine.wav": {
         "cylinders": 10,
         "seed": 1001,
-        "partials": (1.0, 0.7, 0.48, 0.32, 0.22, 0.16, 0.12, 0.085, 0.06, 0.04),
-        "whine": 0.11,
-        "rpm": (
-            (0.0, 0),
-            (2.32, 0),
-            (2.62, 180),
-            (2.92, 900),
-            (3.34, 900),
-            (3.95, 7600),
-            (4.12, 8900),
-            (4.22, 6800),
-            (4.75, 9700),
-            (4.94, 9100),
-            (5.42, 900),
-            (8.55, 850),
-            (9.1, 0),
-        ),
+        "character": "high_v10",
         "starter": 2.32,
+        "rpm": scaled_rpm((
+            (0.0, 0), (2.32, 0), (2.62, 180), (2.92, 900),
+            (3.34, 900), (3.95, 7600), (4.12, 8900),
+            (4.22, 6800), (4.75, 9700), (4.94, 9100),
+            (5.42, 900), (8.55, 850), (9.1, 0),
+        )),
         "pops": (4.23, 4.98, 5.46),
     },
     "mclaren_solus_v10_engine.wav": {
         "cylinders": 10,
         "seed": 520,
-        "partials": (1.0, 0.78, 0.55, 0.39, 0.28, 0.2, 0.14, 0.1, 0.075, 0.05),
-        "whine": 0.15,
-        "rpm": (
-            (0.0, 0),
-            (4.56, 0),
-            (4.83, 180),
-            (5.12, 980),
-            (5.34, 1500),
-            (5.92, 8200),
-            (6.1, 10100),
-            (6.2, 7600),
-            (6.53, 10200),
-            (6.75, 8700),
-            (7.25, 950),
-            (8.55, 850),
-            (9.1, 0),
-        ),
+        "character": "race_v10",
         "starter": 4.56,
-        "pops": (6.2, 6.78, 7.28),
+        "rpm": scaled_rpm((
+            (0.0, 0), (4.56, 0), (4.83, 180), (5.12, 980),
+            (5.34, 1500), (5.92, 8200), (6.1, 10100),
+            (6.2, 7600), (6.53, 10200), (6.75, 8700),
+            (7.25, 950), (8.55, 850), (9.1, 0),
+        )),
+        "pops": (6.20, 6.78, 7.28),
     },
 }
 
 
 def engine_track(profile):
     rng = random.Random(profile["seed"])
-    partials = profile["partials"]
-    rpm_points = tuple(
-        (time * TIME_SCALE, rpm)
-        for time, rpm in profile["rpm"]
-    )
-    max_rpm = max(value for _, value in rpm_points)
+    points = profile["rpm"]
+    cylinders = profile["cylinders"]
+    character = profile["character"]
     start = profile["starter"] * TIME_SCALE
     pops = tuple(time * TIME_SCALE for time in profile["pops"])
-    phase = 0.0
+    max_rpm = max(rpm for _, rpm in points)
+
+    firing_phase = 0.0
     crank_phase = 0.0
-    filtered_noise = 0.0
+    turbulence = 0.0
+    induction = 0.0
+    exhaust_noise = 0.0
+
+    for time in (0.0,):
+        pass
 
     def sample_at(time):
-        nonlocal phase, crank_phase, filtered_noise
-        rpm = eased_value(time, rpm_points)
-        if rpm < 1:
-            starter_progress = (time - start) / 0.44
-            if 0 <= starter_progress <= 1:
-                starter_envelope = math.sin(math.pi * starter_progress) ** 1.4
-                starter = (
-                    0.12 * math.sin(2 * math.pi * 31 * time)
-                    + 0.035 * rng.uniform(-1, 1)
-                ) * starter_envelope
-            else:
-                starter = 0.0
-            return starter
+        nonlocal firing_phase, crank_phase, turbulence, induction, exhaust_noise
+        rpm = sample_rpm(time, points)
 
-        firing_rate = rpm * profile["cylinders"] / 120
-        phase = (phase + 2 * math.pi * firing_rate / RATE) % (2 * math.pi)
-        crank_rate = rpm / 60
-        crank_phase = (crank_phase + 2 * math.pi * crank_rate / RATE) % (2 * math.pi)
+        if rpm < 1.0:
+            starter_progress = (time - start) / 0.48
+            if 0.0 <= starter_progress <= 1.0:
+                envelope = math.sin(math.pi * starter_progress) ** 1.15
+                starter_tone = (
+                    0.10 * math.sin(2 * math.pi * (29 + 17 * starter_progress) * time)
+                    + 0.055 * math.sin(2 * math.pi * (71 + 9 * starter_progress) * time)
+                    + 0.025 * rng.uniform(-1.0, 1.0)
+                )
+                return starter_tone * envelope * edge_fade(time)
+            return 0.0
 
-        exhaust = 0.0
-        for harmonic, strength in enumerate(partials, start=1):
-            harmonic_frequency = firing_rate * harmonic
-            if harmonic_frequency > RATE * 0.46:
-                break
-            exhaust += strength * math.sin(phase * harmonic + 0.11 * harmonic)
-
-        low_order = (
-            0.5 * math.sin(2 * crank_phase)
-            + 0.22 * math.sin(4 * crank_phase + 0.4)
+        load = min(rpm / max_rpm, 1.0)
+        firing_frequency = rpm * cylinders / 120.0
+        crank_frequency = rpm / 60.0
+        firing_phase = (firing_phase + 2.0 * math.pi * firing_frequency / RATE) % (
+            2.0 * math.pi
         )
-        noise_cutoff = 0.012 + 0.065 * min(rpm / max_rpm, 1)
-        filtered_noise += noise_cutoff * (rng.uniform(-1, 1) - filtered_noise)
-        intake = filtered_noise * (0.12 + 0.18 * rpm / max_rpm)
-        whine_frequency = 320 + rpm * 0.19
-        intake_whine = math.sin(2 * math.pi * whine_frequency * time) * profile["whine"]
-        gain = 0.11 + 0.22 * min(rpm / max_rpm, 1)
-        signal = (0.29 * exhaust + 0.16 * low_order + intake + intake_whine) * gain
+        crank_phase = (crank_phase + 2.0 * math.pi * crank_frequency / RATE) % (
+            2.0 * math.pi
+        )
 
-        start_transient = time - start - 0.44
-        if 0 <= start_transient < 0.24:
-            signal += (
-                0.16
-                * math.sin(2 * math.pi * 67 * start_transient)
-                * math.exp(-start_transient * 28)
+        if character == "deep_v8":
+            balance = (0.50, 0.28, 0.14)
+            rumble = 1.18
+            high_whine = 0.030
+        elif character == "high_v10":
+            balance = (0.38, 0.23, 0.23)
+            rumble = 0.72
+            high_whine = 0.095
+        else:
+            balance = (0.32, 0.21, 0.30)
+            rumble = 0.56
+            high_whine = 0.145
+
+        combustion = 0.0
+        for harmonic in range(1, 18):
+            frequency = firing_frequency * harmonic
+            if frequency > 17_000:
+                break
+            if harmonic == 1:
+                strength = balance[0]
+            elif harmonic <= 4:
+                strength = balance[1] / (harmonic ** 0.45)
+            else:
+                strength = balance[2] / (harmonic ** 1.18)
+            combustion += strength * math.sin(
+                firing_phase * harmonic
+                + 0.09 * harmonic
+                + (character == "race_v10") * 0.025 * harmonic
             )
+
+        crank = (
+            0.48 * math.sin(crank_phase)
+            + 0.21 * math.sin(2.0 * crank_phase + 0.35)
+            + 0.11 * math.sin(3.0 * crank_phase + 0.7)
+        )
+
+        turbulence += 0.018 * (rng.uniform(-1.0, 1.0) - turbulence)
+        induction += 0.032 * (rng.uniform(-1.0, 1.0) - induction)
+        exhaust_noise += 0.025 * (rng.uniform(-1.0, 1.0) - exhaust_noise)
+
+        intake_tonal = math.sin(
+            2.0 * math.pi * (290.0 + rpm * 0.23) * time
+        )
+        race_whine = math.sin(
+            2.0 * math.pi * (540.0 + rpm * 0.31) * time
+        )
+        induction_layer = (
+            0.18 * induction * (0.35 + 0.65 * load)
+            + 0.11 * intake_tonal * high_whine
+            + 0.08 * race_whine * high_whine
+        )
+        exhaust_layer = (
+            0.16 * exhaust_noise * (0.45 + 0.55 * load)
+            + 0.11 * math.sin(firing_phase * 0.5)
+        )
+
         for pop_time in pops:
             elapsed = time - pop_time
-            if 0 <= elapsed < 0.075:
-                signal += (
-                    0.12 * math.sin(2 * math.pi * (115 - 240 * elapsed) * elapsed)
-                    + 0.018 * rng.uniform(-1, 1)
-                ) * math.exp(-elapsed * 44)
+            if 0.0 <= elapsed < 0.095:
+                decay = math.exp(-elapsed * 43.0)
+                crack = (
+                    0.13 * math.sin(2.0 * math.pi * (175.0 - 850.0 * elapsed) * elapsed)
+                    + 0.035 * rng.uniform(-1.0, 1.0)
+                )
+                exhaust_layer += crack * decay
 
-        fade_out = min(1.0, max(0.0, (DURATION - time) / 0.55))
-        return signal * fade_out
+        start_transient = time - start - 0.48
+        transient = 0.0
+        if 0.0 <= start_transient < 0.34:
+            transient = (
+                0.16 * math.sin(2.0 * math.pi * 58.0 * start_transient)
+                * math.exp(-start_transient * 25.0)
+            )
+
+        rpm_gain = 0.58 + 0.42 * load
+        if character == "deep_v8":
+            signal = (
+                rumble * crank * 0.44
+                + combustion * 0.30
+                + induction_layer * 0.72
+                + exhaust_layer * 0.98
+            )
+        elif character == "high_v10":
+            signal = (
+                rumble * crank * 0.26
+                + combustion * 0.34
+                + induction_layer * 1.02
+                + exhaust_layer * 0.82
+            )
+        else:
+            signal = (
+                rumble * crank * 0.22
+                + combustion * 0.37
+                + induction_layer * 1.15
+                + exhaust_layer * 0.92
+            )
+
+        # Short shift dips prevent the profile from sounding like a continuous saw.
+        shift_dips = (
+            (2.28, 0.20),
+            (4.22, 0.18),
+            (4.94, 0.16),
+            (6.20, 0.18),
+            (6.78, 0.16),
+        )
+        for shift_time, width in shift_dips:
+            scaled_shift = shift_time * TIME_SCALE
+            if abs(time - scaled_shift) < width:
+                amount = 1.0 - abs(time - scaled_shift) / width
+                rpm_gain *= 1.0 - 0.28 * amount * amount
+
+        signal = (signal * rpm_gain + transient) * edge_fade(time)
+        return signal
 
     return sample_at
 
 
 def mechanical_track():
     rng = random.Random(431)
-    shift_cues = (
-        (0.27, 820, 0.11),
-        (2.2, 1150, 0.075),
-        (2.83, 460, 0.065),
-        (2.42, 880, 0.1),
-        (4.18, 1280, 0.08),
-        (4.99, 520, 0.07),
-        (4.66, 950, 0.1),
+    cues = (
+        (0.27, 820, 0.085),
+        (2.20, 1150, 0.060),
+        (2.42, 880, 0.075),
+        (2.83, 460, 0.055),
+        (4.18, 1280, 0.070),
+        (4.66, 950, 0.080),
+        (4.99, 520, 0.060),
+        (5.70, 760, 0.055),
+        (5.84, 760, 0.055),
+        (5.98, 760, 0.055),
+        (6.18, 1300, 0.050),
+        (6.32, 1300, 0.050),
+        (6.46, 1300, 0.050),
     )
-    headlight_cues = (
-        (5.70, 760, 0.065),
-        (5.84, 760, 0.065),
-        (5.98, 760, 0.065),
-        (6.18, 1300, 0.055),
-        (6.32, 1300, 0.055),
-        (6.46, 1300, 0.055),
-    )
-    cues = tuple(
-        (start * TIME_SCALE, frequency, level)
-        for start, frequency, level in shift_cues
-    ) + headlight_cues
 
     def sample_at(time):
         output = 0.0
-        for start, frequency, level in cues:
+        for original_start, frequency, level in cues:
+            start = original_start * TIME_SCALE
             elapsed = time - start
-            if 0 <= elapsed < 0.13:
-                click = math.sin(2 * math.pi * frequency * elapsed)
-                body = math.sin(2 * math.pi * (frequency * 0.19) * elapsed)
-                output += level * (0.72 * click + 0.28 * body) * math.exp(-elapsed * 34)
-        noise = rng.uniform(-1, 1) * 0.002
-        return (output + noise) * fade(time, 0, DURATION)
+            if 0.0 <= elapsed < 0.145:
+                click = math.sin(2.0 * math.pi * frequency * elapsed)
+                body = math.sin(2.0 * math.pi * frequency * 0.19 * elapsed)
+                metallic = math.sin(2.0 * math.pi * frequency * 2.7 * elapsed)
+                envelope = math.exp(-elapsed * 31.0)
+                output += level * (0.58 * click + 0.24 * body + 0.18 * metallic) * envelope
+
+        fine_noise = rng.uniform(-1.0, 1.0) * 0.0012
+        return (output + fine_noise) * edge_fade(time)
 
     return sample_at
 
@@ -256,18 +327,21 @@ def ambience_track():
 
     def sample_at(time):
         nonlocal left_noise, right_noise
-        left_noise += 0.004 * (rng.uniform(-1, 1) - left_noise)
-        right_noise += 0.004 * (rng.uniform(-1, 1) - right_noise)
-        envelope = fade(time, 0, 0.9) * min(
-            1.0,
-            max(0.0, (DURATION - time) / 1.0)
+        left_noise += 0.0035 * (rng.uniform(-1.0, 1.0) - left_noise)
+        right_noise += 0.0035 * (rng.uniform(-1.0, 1.0) - right_noise)
+        envelope = edge_fade(time, fade_in=0.75, fade_out=1.15)
+
+        air = (
+            0.010 * left_noise * math.sin(2.0 * math.pi * 37.0 * time + 0.2)
+            + 0.006 * math.sin(2.0 * math.pi * 58.0 * time)
+            + 0.004 * math.sin(2.0 * math.pi * 121.0 * time + 0.6)
         )
-        hum = 0.012 * math.sin(2 * math.pi * 58 * time)
-        low_room = 0.008 * math.sin(2 * math.pi * 97 * time + 0.4)
-        return (
-            (hum + low_room + 0.018 * left_noise) * envelope,
-            (hum + low_room + 0.018 * right_noise) * envelope,
+        right = (
+            0.010 * right_noise * math.sin(2.0 * math.pi * 41.0 * time)
+            + 0.006 * math.sin(2.0 * math.pi * 58.0 * time + 0.18)
+            + 0.004 * math.sin(2.0 * math.pi * 119.0 * time + 0.3)
         )
+        return air * envelope, right * envelope
 
     return sample_at
 
@@ -275,25 +349,34 @@ def ambience_track():
 def whoosh_track():
     rng = random.Random(2718)
     noise = 0.0
-    events = tuple(
-        (time * TIME_SCALE, direction)
-        for time, direction in ((1.62, -1), (3.48, 1), (5.35, -1), (6.38, 1))
+    events = (
+        (1.62, -1),
+        (3.48, 1),
+        (5.35, -1),
+        (6.38, 1),
     )
 
     def sample_at(time):
         nonlocal noise
-        noise += 0.08 * (rng.uniform(-1, 1) - noise)
-        left = right = 0.0
-        for start, direction in events:
-            amount = (time - start) / 0.56
-            if 0 <= amount <= 1:
-                envelope = math.sin(math.pi * amount) ** 1.6
-                pan = direction * (1 - 2 * amount) * 0.72
-                sweep = math.sin(2 * math.pi * (115 + 430 * amount) * (time - start))
-                layer = (0.55 * noise + 0.45 * sweep) * envelope * 0.11
-                left += layer * math.sqrt((1 - pan) / 2)
-                right += layer * math.sqrt((1 + pan) / 2)
-        return left, right
+        noise += 0.065 * (rng.uniform(-1.0, 1.0) - noise)
+        left = 0.0
+        right = 0.0
+
+        for original_start, direction in events:
+            start = original_start * TIME_SCALE
+            amount = (time - start) / 0.64
+            if 0.0 <= amount <= 1.0:
+                envelope = math.sin(math.pi * amount) ** 1.35
+                pan = direction * (1.0 - 2.0 * amount)
+                sweep = math.sin(
+                    2.0 * math.pi * (95.0 + 520.0 * amount) * (time - start)
+                )
+                air = noise * 0.72 + sweep * 0.28
+                layer = air * envelope * 0.095
+                left += layer * math.sqrt(max(0.0, (1.0 - pan) / 2.0))
+                right += layer * math.sqrt(max(0.0, (1.0 + pan) / 2.0))
+
+        return left * edge_fade(time), right * edge_fade(time)
 
     return sample_at
 

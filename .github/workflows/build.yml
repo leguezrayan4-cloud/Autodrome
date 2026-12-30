@@ -134,6 +134,9 @@ jobs:
             fi
           done
 
+      - name: Validate cinematic audio
+        run: python3 Tools/verify_cinematic_audio.py
+
       - name: Create unsigned IPA
         run: |
           APP=$(find build/Build/Products/Release-iphoneos \

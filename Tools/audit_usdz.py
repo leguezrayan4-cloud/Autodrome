@@ -241,21 +241,38 @@ def inspect_container(usdz_path: Path) -> Dict[str, Any]:
     return info
 
 
+def _input_has_authored_value(inp: Any) -> bool:
+    """Vérifie de façon compatible OpenUSD 0.26.11 si un UsdShade.Input a une valeur définie."""
+    if not inp:
+        return False
+    attr = inp.GetAttr()
+    return bool(attr and attr.HasAuthoredValue())
+
+
 def extract_shader_input(shader: Any, input_name: str) -> Dict[str, Any]:
     inp = shader.GetInput(input_name)
-    if not inp or not inp.HasAuthoredValue() and not inp.HasConnectedSource():
+    if not inp:
+        return {}
+    has_authored = _input_has_authored_value(inp)
+    has_connected = bool(inp.HasConnectedSource())
+    if not has_authored and not has_connected:
         return {}
     result: Dict[str, Any] = {}
-    if inp.HasConnectedSource():
-        sources, _ = UsdShade.ConnectableAPI.GetConnectedSources(inp)
+    if has_connected:
+        conn_result = UsdShade.ConnectableAPI.GetConnectedSources(inp)
+        sources = conn_result[0] if isinstance(conn_result, tuple) else conn_result
         links = []
-        for src in sources:
+        for src in sources or []:
+            if not src or not getattr(src, "source", None):
+                continue
             src_prim = src.source.GetPrim()
+            if not src_prim or not src_prim.IsValid():
+                continue
             src_shader = UsdShade.Shader(src_prim)
             src_info: Dict[str, Any] = {
                 "source_prim": str(src_prim.GetPath()),
-                "source_name": src.sourceName,
-                "source_id": src_shader.GetIdAttr().Get() if src_shader else None,
+                "source_name": str(getattr(src, "sourceName", "")),
+                "source_id": str(src_shader.GetIdAttr().Get()) if src_shader and src_shader.GetIdAttr() and src_shader.GetIdAttr().Get() is not None else None,
             }
             if src_shader:
                 file_inp = src_shader.GetInput("file")
@@ -264,19 +281,26 @@ def extract_shader_input(shader: Any, input_name: str) -> Dict[str, Any]:
                     if file_val:
                         src_info["texture_file"] = safe_value(file_val)
                 cs_inp = src_shader.GetInput("sourceColorSpace")
-                if cs_inp and cs_inp.Get() is not None:
-                    src_info["color_space"] = str(cs_inp.Get())
+                if cs_inp:
+                    cs_val = cs_inp.Get()
+                    if cs_val is not None:
+                        src_info["color_space"] = str(cs_val)
                 st_inp = src_shader.GetInput("st")
                 if st_inp and st_inp.HasConnectedSource():
-                    st_sources, _ = UsdShade.ConnectableAPI.GetConnectedSources(st_inp)
-                    if st_sources:
-                        uv_shader = UsdShade.Shader(st_sources[0].source.GetPrim())
-                        uv_var = uv_shader.GetInput("varname").Get() if uv_shader and uv_shader.GetInput("varname") else None
-                        if uv_var is not None:
-                            src_info["uv_primvar"] = str(uv_var)
+                    st_conn = UsdShade.ConnectableAPI.GetConnectedSources(st_inp)
+                    st_sources = st_conn[0] if isinstance(st_conn, tuple) else st_conn
+                    if st_sources and getattr(st_sources[0], "source", None):
+                        uv_prim = st_sources[0].source.GetPrim()
+                        if uv_prim and uv_prim.IsValid():
+                            uv_shader = UsdShade.Shader(uv_prim)
+                            varname_inp = uv_shader.GetInput("varname") if uv_shader else None
+                            uv_var = varname_inp.Get() if varname_inp else None
+                            if uv_var is not None:
+                                src_info["uv_primvar"] = str(uv_var)
             links.append(src_info)
-        result["connected_sources"] = links
-    if inp.HasAuthoredValue():
+        if links:
+            result["connected_sources"] = links
+    if has_authored:
         val = inp.Get()
         if val is not None:
             result["value"] = safe_value(val)
@@ -315,9 +339,12 @@ def inspect_materials(stage: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
         surface_output = mat.GetSurfaceOutput()
         surface_shader = None
         if surface_output and surface_output.HasConnectedSource():
-            shader, _, _ = UsdShade.ConnectableAPI.GetConnectedSource(surface_output)
+            conn = UsdShade.ConnectableAPI.GetConnectedSource(surface_output)
+            shader = conn[0] if conn and len(conn) >= 1 else None
             if shader:
-                surface_shader = UsdShade.Shader(shader.GetPrim())
+                src_prim = shader.GetPrim()
+                if src_prim and src_prim.IsValid():
+                    surface_shader = UsdShade.Shader(src_prim)
         if surface_shader:
             mat_data["surface_shader"] = {
                 "path": str(surface_shader.GetPath()),
@@ -511,7 +538,7 @@ def inspect_stage_pxr(usdz_path: Path) -> Dict[str, Any]:
                 pv.GetPrimvarName()
                 for pv in primvars_api.GetPrimvars()
                 if pv.GetPrimvarName().lower() in ("st", "uv", "uvmap", "texcoord", "st0", "st1")
-                or pv.GetTypeName().type.typeName.startswith("texCoord")
+                or str(pv.GetTypeName()).lower().startswith("texcoord")
             ]
             has_uvs = len(uv_names) > 0
             if has_uvs:
@@ -673,7 +700,7 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
                 continue
             c = m["container"]
             o = m["openusd"]
-            usd_fmt = o_fmt = c["usd_layers"][0]["format"].split()[0] if c["usd_layers"] else "?"
+            usd_fmt = c["usd_layers"][0]["format"].split()[0] if c["usd_layers"] else "?"
             dims = o["geometry"]["dimensions_meters_estimated"]
             dims_str = f"{dims[0]:.2f}×{dims[1]:.2f}×{dims[2]:.2f}" if dims else "n/d"
             lines.append(

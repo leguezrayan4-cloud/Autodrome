@@ -1,0 +1,116 @@
+name: Audit USDZ Models
+
+on:
+  workflow_dispatch:
+    inputs:
+      python_version:
+        description: "Version Python (usd-core requiert Python < 3.15)"
+        required: false
+        default: "3.12"
+        type: choice
+        options:
+          - "3.12"
+          - "3.13"
+          - "3.11"
+
+permissions:
+  contents: read
+
+jobs:
+  audit-usdz:
+    name: Inspect 5 CC BY 4.0 USDZ models
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect runner environment and system USD tools
+        run: |
+          echo "=== Système ==="
+          sw_vers
+          uname -m
+          echo ""
+          echo "=== Outils USD système éventuellement présents ==="
+          for tool in usdcat usdchecker usdedit usdzconvert usdutil; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "OK: $tool -> $(command -v "$tool")"
+            else
+              echo "ABSENT: $tool"
+            fi
+          done
+          if xcrun --find usdzconvert >/dev/null 2>&1; then
+            echo "OK: xcrun usdzconvert -> $(xcrun --find usdzconvert)"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version || '3.12' }}
+
+      - name: Install OpenUSD (usd-core) and Pillow
+        run: |
+          python3 -V
+          python3 -m venv .venv-usdz
+          source .venv-usdz/bin/activate
+          python -m pip install --upgrade pip
+          if ! python -m pip install --no-cache-dir usd-core Pillow 2>&1 | tee pip-usdz-install.log; then
+            echo "::error::Échec de l'installation de usd-core / Pillow sur $(uname -m) avec Python $(python -V)."
+            echo "=== Diagnostic ==="
+            python -m pip debug --verbose | head -n 40 || true
+            exit 1
+          fi
+
+      - name: Verify OpenUSD (pxr) runtime availability
+        run: |
+          source .venv-usdz/bin/activate
+          python - <<'PY'
+          from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
+          print("OpenUSD pxr opérationnel !")
+          print("Usd.GetVersion() =", Usd.GetVersion())
+          print("Modules vérifiés : Gf, Sdf, Usd, UsdGeom, UsdShade")
+          PY
+
+      - name: Verify target USDZ files exist
+        run: |
+          MISSING=0
+          for FILE in \
+            "Resources/Vehicles/2019_Chevrolet_Corvette_C8_Stingray.usdz" \
+            "Resources/Vehicles/lexus_lfa_patrol.usdz" \
+            "Resources/Vehicles/mclaren_solus_gt.usdz" \
+            "Resources/Models_USDZ_TODO/mclaren_mp4_27_f1.usdz" \
+            "Resources/Models_USDZ_TODO/mclaren_ultimate_vgt.usdz"; do
+            if [ ! -s "$FILE" ]; then
+              echo "::error::Fichier USDZ absent ou vide : $FILE"
+              MISSING=1
+            else
+              ls -lh "$FILE"
+            fi
+          done
+          exit "$MISSING"
+
+      - name: Run USDZ technical audit
+        run: |
+          source .venv-usdz/bin/activate
+          mkdir -p audit_output
+          python Tools/audit_usdz.py --repo-root . --output-dir audit_output
+
+      - name: Publish audit summary to GitHub Step Summary
+        if: always() && hashFiles('audit_output/AUDIT_USDZ.md') != ''
+        run: |
+          cat audit_output/AUDIT_USDZ.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload USDZ audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AUTODROME-USDZ-Audit
+          if-no-files-found: error
+          path: |
+            audit_output/AUDIT_USDZ.md
+            audit_output/AUDIT_USDZ.json
+            pip-usdz-install.log
+          retention-days: 30

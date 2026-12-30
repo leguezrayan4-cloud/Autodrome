@@ -4,8 +4,8 @@
 
 Le workflow `.github/workflows/build.yml` génère `AUTODROME.xcodeproj` avec
 XcodeGen, puis construit une IPA iOS non signée sur `macos-26`. La cible
-supporte iOS 16 et inclut les modèles USDZ déclarés dans `Resources/Vehicles`.
-`codemagic.yaml` conserve la même configuration de ressources.
+supporte iOS 16 et inclut les modèles USDZ, sons et icônes déclarés dans
+`Resources`. `codemagic.yaml` conserve la même configuration de ressources.
 
 Pour générer le projet localement sur macOS, installer XcodeGen, créer un
 `project.yml` reprenant la configuration du workflow, puis exécuter
@@ -36,3 +36,22 @@ Pour générer le projet localement sur macOS, installer XcodeGen, créer un
 
 La compilation ne vérifie pas à elle seule le rendu visuel ni la fréquence
 d’images sur un iPhone physique; ces points doivent être contrôlés sur appareil.
+
+## Icônes de l’application
+
+- Les JPEG originaux et leur correspondance numérotée sont conservés dans
+  `Resources/AppIcons`. Le catalogue `AppIcons.xcassets` contient les versions
+  PNG 1024 × 1024, les aperçus de la galerie et les icônes alternatives.
+- L’image 9 (`AppIcon`) reste l’icône principale de repli. L’image 2 est sa
+  variante claire native; l’image 9 est sa variante sombre sur les systèmes
+  qui prennent en charge ces apparences d’icône.
+- Sur iOS 16 et 17, `UIApplication.setAlternateIconName` applique le choix
+  manuel. iOS présente sa propre confirmation système; l’application ne peut
+  ni la supprimer ni garantir que le joueur l’acceptera.
+- La galerie se trouve sous Paramètres → Apparence → Icône de l’application.
+  Elle relit `UIApplication.alternateIconName`; l’image 9 remet l’icône
+  principale. La préférence n’est pas dupliquée dans `UserDefaults`.
+- L’apparence de l’icône de l’écran d’accueil peut être réglée séparément de
+  l’apparence de l’application dans iOS 18 et versions ultérieures. Le système
+  choisit la variante native; l’application ne peut pas lire ce réglage de
+  l’écran d’accueil.

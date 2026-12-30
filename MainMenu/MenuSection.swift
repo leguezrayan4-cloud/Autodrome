@@ -45,8 +45,6 @@ enum MenuSection: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Nothing is wired up to a real screen yet. Flip this to `true`
-    /// section by section as each one gets built, instead of adding a
-    /// new enum or menu layout.
-    var isImplemented: Bool { false }
+    /// Keep unavailable sections visibly disabled until their screens exist.
+    var isImplemented: Bool { self == .settings }
 }

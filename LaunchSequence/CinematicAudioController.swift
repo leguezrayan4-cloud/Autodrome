@@ -84,7 +84,6 @@ enum CinematicAudioController {
         source.isPositional = positional
         source.loops = false
         source.volume = volume
-        source.reverbAmount = positional ? 0.08 : 0.12
         source.rate = 1.0
         source.load()
         return source

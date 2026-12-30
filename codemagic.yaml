@@ -148,6 +148,9 @@ workflows:
             fi
           done
 
+      - name: Validate cinematic audio
+        script: python3 Tools/verify_cinematic_audio.py
+
       - name: Create unsigned IPA
         script: |
           APP=$(find build/Build/Products/Release-iphoneos \

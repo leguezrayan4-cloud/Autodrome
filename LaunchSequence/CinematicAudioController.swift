@@ -27,7 +27,7 @@ enum CinematicAudioController {
             let source = try makeSource(
                 definition.engineAudioResourceName,
                 positional: true,
-                volume: 0.55
+                volume: engineVolume(for: definition)
             )
             car.runAction(
                 .playAudio(source, waitForCompletion: false),
@@ -38,17 +38,17 @@ enum CinematicAudioController {
         let ambience = try makeSource(
             "showroom_ambience",
             positional: false,
-            volume: 0.2
+            volume: 0.14
         )
         let mechanicalCues = try makeSource(
             "mechanical_cues",
             positional: false,
-            volume: 0.28
+            volume: 0.22
         )
         let cameraWhooshes = try makeSource(
             "camera_orbit_whooshes",
             positional: false,
-            volume: 0.18
+            volume: 0.16
         )
 
         scene.rootNode.runAction(
@@ -84,7 +84,21 @@ enum CinematicAudioController {
         source.isPositional = positional
         source.loops = false
         source.volume = volume
+        source.rate = 1.0
         source.load()
         return source
+    }
+
+    private static func engineVolume(for definition: CarDefinition) -> Float {
+        switch definition.id {
+        case "corvette-c8-stingray":
+            return 0.50
+        case "lexus-lfa":
+            return 0.46
+        case "mclaren-solus-gt":
+            return 0.48
+        default:
+            return 0.48
+        }
     }
 }

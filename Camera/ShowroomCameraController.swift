@@ -13,6 +13,12 @@ final class ShowroomCameraController {
     private let moveActionKey = "showroomCameraTransition"
     private let orbitActionKey = "showroomCameraIdleOrbit"
 
+    /// Vitesse de l'orbite actuellement en cours, `nil` si aucune orbite
+    /// n'est active. Permet à `startIdleOrbit` d'être idempotent : un appel
+    /// répété avec la même vitesse (typiquement depuis `updateUIView`, qui
+    /// peut être invoqué très fréquemment par SwiftUI) ne relance pas
+    /// l'action, il laisse l'orbite déjà en cours continuer sans heurt.
+    private var activeIdleOrbitSpeed: Float?
     private var currentLookAt: SCNVector3
     private var orbitRadius: Float = 5.2
     private var orbitAzimuth: Float = 0.6
@@ -61,7 +67,7 @@ final class ShowroomCameraController {
     /// Déplace la caméra de façon cinématique vers l'emplacement réel de la voiture choisie.
     func transition(to target: GarageCameraTarget, duration: TimeInterval = 0.95) {
         cameraNode.removeAction(forKey: moveActionKey)
-        cameraNode.removeAction(forKey: orbitActionKey)
+        cancelIdleOrbitTracking()
         lookAtNode.removeAction(forKey: moveActionKey)
 
         currentLookAt = target.lookAtWorldPosition
@@ -88,7 +94,7 @@ final class ShowroomCameraController {
 
     func snap(to target: GarageCameraTarget) {
         cameraNode.removeAction(forKey: moveActionKey)
-        cameraNode.removeAction(forKey: orbitActionKey)
+        cancelIdleOrbitTracking()
         lookAtNode.removeAction(forKey: moveActionKey)
 
         cameraNode.position = target.cameraWorldPosition
@@ -101,7 +107,7 @@ final class ShowroomCameraController {
     /// Rotation orbitale fluide à un doigt autour du véhicule actif.
     func applyOrbitDelta(deltaX: Float, deltaY: Float) {
         cameraNode.removeAction(forKey: moveActionKey)
-        cameraNode.removeAction(forKey: orbitActionKey)
+        cancelIdleOrbitTracking()
         lookAtNode.removeAction(forKey: moveActionKey)
 
         orbitAzimuth -= deltaX * 0.0068
@@ -113,14 +119,26 @@ final class ShowroomCameraController {
     func applyZoomScale(_ scale: Float) {
         guard scale > 0.001 else { return }
         cameraNode.removeAction(forKey: moveActionKey)
-        cameraNode.removeAction(forKey: orbitActionKey)
+        cancelIdleOrbitTracking()
 
         orbitRadius = min(max(orbitRadius / scale, minRadius), maxRadius)
         updateCameraPositionFromOrbit()
     }
 
     /// Rotation lente continue pour le fond 3D vivant du menu principal.
+    ///
+    /// Idempotent : SwiftUI peut appeler `updateUIView` (et donc cette
+    /// méthode) de très nombreuses fois par seconde pendant une animation
+    /// d'interface, sans qu'aucune nouvelle action SceneKit ne soit
+    /// recréée tant que l'orbite déjà en cours tourne à la même vitesse.
+    /// Cela évite de multiplier les actions et garde un mouvement de
+    /// caméra parfaitement fluide et continu.
     func startIdleOrbit(speedRadPerSec: Float = 0.14) {
+        if activeIdleOrbitSpeed == speedRadPerSec,
+           cameraNode.action(forKey: orbitActionKey) != nil {
+            return
+        }
+        activeIdleOrbitSpeed = speedRadPerSec
         cameraNode.removeAction(forKey: orbitActionKey)
         let action = SCNAction.repeatForever(
             SCNAction.customAction(duration: 10.0) { [weak self] _, _ in
@@ -133,6 +151,12 @@ final class ShowroomCameraController {
     }
 
     func stopIdleOrbit() {
+        guard activeIdleOrbitSpeed != nil else { return }
+        cancelIdleOrbitTracking()
+    }
+
+    private func cancelIdleOrbitTracking() {
+        activeIdleOrbitSpeed = nil
         cameraNode.removeAction(forKey: orbitActionKey)
     }
 

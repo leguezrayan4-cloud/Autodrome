@@ -1,9 +1,7 @@
 import Foundation
 
-/// Every future section of AUTODROME's main menu. Listing them all
-/// now — even though almost none are built yet — is what lets
-/// `MainMenuView` lay out the real, final menu structure today instead
-/// of a throwaway placeholder that gets rebuilt later.
+/// The main menu's navigation destinations, including sections not yet
+/// implemented. Unavailable sections remain visible but disabled.
 enum MenuSection: String, CaseIterable, Identifiable {
     case garage
     case dealerships
@@ -46,5 +44,5 @@ enum MenuSection: String, CaseIterable, Identifiable {
     }
 
     /// Keep unavailable sections visibly disabled until their screens exist.
-    var isImplemented: Bool { self == .settings }
+    var isImplemented: Bool { self == .settings || self == .openWorld }
 }

@@ -57,6 +57,7 @@ jobs:
                 - path: Core
                 - path: LaunchSequence
                 - path: MainMenu
+                - path: DrivingWorld
                 - path: Settings
                 - path: Supporting
                 - path: Resources/Vehicles

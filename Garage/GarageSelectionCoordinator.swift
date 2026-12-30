@@ -9,6 +9,19 @@ import Foundation
 ///   et progressivement la caméra vers la voiture sélectionnée.
 /// - Les autres voitures restent stationnées à leurs emplacements respectifs.
 final class GarageSelectionCoordinator: ObservableObject {
+    /// Source de vérité unique partagée par toutes les sections qui
+    /// affichent ou modifient la sélection de véhicule (menu principal,
+    /// Garage/Lobby, et toute section future qui en aurait besoin).
+    ///
+    /// Avant l'Étape 3, `GarageLobbyView` recréait sa propre instance de ce
+    /// coordinateur à chaque ouverture du Garage, indépendante de celle du
+    /// menu principal : la voiture sélectionnée, les emplacements et la
+    /// cible de caméra pouvaient donc diverger entre les deux sections, ou
+    /// revenir à un état obsolète en quittant le Garage. `shared` élimine
+    /// ce risque en garantissant une seule instance vivante pour toute la
+    /// session de l'application.
+    static let shared = GarageSelectionCoordinator()
+
     @Published private(set) var tier: GarageTier
     @Published private(set) var parkedVehicles: [GarageParkedVehicle]
     @Published private(set) var selectedVehicleID: String

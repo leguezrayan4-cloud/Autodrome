@@ -55,3 +55,18 @@ d’images sur un iPhone physique; ces points doivent être contrôlés sur appa
   l’apparence de l’application dans iOS 18 et versions ultérieures. Le système
   choisit la variante native; l’application ne peut pas lire ce réglage de
   l’écran d’accueil.
+
+## Socle de conduite libre
+
+- L’entrée « Monde ouvert » permet de choisir explicitement un des trois
+  modèles USDZ déjà attribués, puis de conduire avec les contrôles tactiles
+  SceneKit. Aucun véhicule n’est choisi automatiquement.
+- Le socle contient une vaste surface physique, une boucle asphaltée simple,
+  une caméra de poursuite et une simulation `SCNPhysicsVehicle`. Le modèle
+  sélectionné reprend sa dernière position sauvegardée séparément de celles
+  des autres véhicules.
+- Ce socle n’est pas encore le monde ouvert final ni le garage physique. Le
+  dépôt ne contient pas encore d’environnement résidentiel, de modèle de
+  bâtiment, de collection/possession, de personnalisation, d’améliorations,
+  d’économie, de missions ou de progression. Aucune de ces mécaniques n’est
+  simulée par cette étape.

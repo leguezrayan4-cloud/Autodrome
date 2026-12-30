@@ -6,6 +6,7 @@ import SwiftUI
 struct MainMenuView: View {
     @State private var pendingSection: MenuSection?
     @State private var isSettingsPresented = false
+    @State private var isDrivingPresented = false
 
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 18)]
 
@@ -22,6 +23,8 @@ struct MainMenuView: View {
                             MenuTile(section: section) {
                                 if section == .settings {
                                     isSettingsPresented = true
+                                } else if section == .openWorld {
+                                    isDrivingPresented = true
                                 } else {
                                     pendingSection = section
                                 }
@@ -43,6 +46,9 @@ struct MainMenuView: View {
         }
         .fullScreenCover(isPresented: $isSettingsPresented) {
             GameSettingsView()
+        }
+        .fullScreenCover(isPresented: $isDrivingPresented) {
+            DrivingWorldEntryView()
         }
     }
 

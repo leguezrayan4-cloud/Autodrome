@@ -5,7 +5,11 @@ import SwiftUI
 /// S'ouvre sur le showroom 3D vivant avec une transition mécanique progressive
 /// et une navigation par grandes cartes horizontales.
 struct MainMenuView: View {
-    @StateObject private var selectionCoordinator = GarageSelectionCoordinator()
+    // Source de vérité unique et partagée pour la sélection des véhicules :
+    // le menu principal et le Garage lisent et modifient le même
+    // coordinateur, ce qui évite toute désynchronisation (voiture
+    // sélectionnée, emplacements, voile caméra) entre les deux sections.
+    @ObservedObject private var selectionCoordinator = GarageSelectionCoordinator.shared
     @StateObject private var thumbnailCache = VehicleThumbnailCache.shared
 
     @State private var pendingSection: MenuSection?
@@ -28,6 +32,11 @@ struct MainMenuView: View {
                 showroomController: nil,
                 allowsOrbitGestures: false,
                 idleOrbit: true,
+                // Une autre section 3D lourde est ouverte par-dessus le menu
+                // (Garage ou Conduite) : son propre rendu continu doit être
+                // suspendu pendant ce temps pour ne pas faire tourner deux
+                // scènes lourdes en parallèle.
+                suspendRendering: isGaragePresented || isDrivingPresented,
                 onLoadErrors: { loadErrors = $0 }
             )
             .ignoresSafeArea()

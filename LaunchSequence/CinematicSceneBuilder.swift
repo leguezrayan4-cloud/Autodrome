@@ -1,23 +1,17 @@
 import SceneKit
 import UIKit
 
-/// Assembles the whole cinematic scene: a reflective floor, dramatic
-/// three-point lighting, a small row of provisional cars, and the
-/// camera the sequence will fly around.
+/// Assembles the cinematic showroom around the bundled licensed car models.
 enum CinematicSceneBuilder {
     static let cameraNodeName = "cinematicCamera"
 
-    /// Builds the scene and returns it together with the three
-    /// signature car nodes (in fixed display order), so the caller
-    /// can hand them to `CameraCinematicsController` without having
-    /// to re-look them up by name.
-    static func buildScene() -> (scene: SCNScene, cars: [SCNNode]) {
+    static func buildScene() throws -> (scene: SCNScene, cars: [SCNNode]) {
         let scene = SCNScene()
         scene.background.contents = UIColor.black
 
         addFloor(to: scene)
         addLighting(to: scene)
-        let cars = addCars(to: scene)
+        let cars = try addCars(to: scene)
         addCamera(to: scene)
 
         return (scene, cars)
@@ -74,22 +68,18 @@ enum CinematicSceneBuilder {
         scene.rootNode.addChildNode(ambientNode)
     }
 
-    /// Fixed world position/rotation per signature car, matched by
-    /// index to `CarDefinition.signatureThree`. The layout itself is
-    /// hand-placed; each car's real measured size (not these numbers)
-    /// is what the camera actually uses — see `CameraShotPlanner`.
+    /// Fixed positions keep the three real models from overlapping.
     private static let layout: [(position: SCNVector3, yaw: Float)] = [
-        (SCNVector3(x: 3.4, y: 0, z: 0.4), -.pi / 14),   // vantis-gt
-        (SCNVector3(x: 0, y: 0, z: -1.2), .pi / 10),     // aurora-spyder
-        (SCNVector3(x: -3.2, y: 0, z: 0), 0)              // brutus-450
+        (SCNVector3(x: 3.1, y: 0, z: 0.4), -.pi / 14),
+        (SCNVector3(x: 0, y: 0, z: -0.8), .pi / 10),
+        (SCNVector3(x: -3.1, y: 0, z: 0.2), 0)
     ]
 
     @discardableResult
-    private static func addCars(to scene: SCNScene) -> [SCNNode] {
+    private static func addCars(to scene: SCNScene) throws -> [SCNNode] {
         var carNodes: [SCNNode] = []
-        for (index, definition) in CarDefinition.signatureThree.enumerated() {
-            let car = CarFactory.makeCar(for: definition)
-            let placement = layout[index % layout.count]
+        for (definition, placement) in zip(CarDefinition.signatureThree, layout) {
+            let car = try CarFactory.makeCar(for: definition)
             car.position = placement.position
             car.eulerAngles.y = placement.yaw
             scene.rootNode.addChildNode(car)

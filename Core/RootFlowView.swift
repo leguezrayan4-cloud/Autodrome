@@ -1,12 +1,7 @@
 import SwiftUI
 
-/// Root of the navigation flow.
-///
-/// For Step 1 it only ever shows the launch cinematic, then flips to
-/// a temporary placeholder once the intro reports it has finished.
-/// The placeholder exists purely so the hand-off can be tested end to
-/// end; it is NOT the lobby and must be fully replaced when the lobby
-/// step is built.
+/// Root of the navigation flow: launch cinematic, then the real main
+/// menu once the intro reports it has finished.
 struct RootFlowView: View {
     @State private var stage: AppFlowStage = .launchCinematic
 
@@ -18,13 +13,13 @@ struct RootFlowView: View {
             case .launchCinematic:
                 LaunchScreenView {
                     withAnimation(.easeInOut(duration: 0.6)) {
-                        stage = .postLaunchPlaceholder
+                        stage = .mainMenu
                     }
                 }
                 .transition(.opacity)
 
-            case .postLaunchPlaceholder:
-                PostLaunchPlaceholderView()
+            case .mainMenu:
+                MainMenuView()
                     .transition(.opacity)
             }
         }

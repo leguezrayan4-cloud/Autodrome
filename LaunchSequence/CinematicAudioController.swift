@@ -23,7 +23,6 @@ enum CinematicAudioController {
             throw AudioError.unexpectedVehicleCount
         }
 
-        scene.audioListener = cameraNode
         for (car, definition) in zip(cars, CarDefinition.signatureThree) {
             let source = try makeSource(
                 definition.engineAudioResourceName,

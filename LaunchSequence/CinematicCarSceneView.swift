@@ -35,6 +35,7 @@ struct CinematicCarSceneView: UIViewRepresentable {
 
             view.scene = built.scene
             view.pointOfView = cameraNode
+            view.audioListener = cameraNode
             try CameraCinematicsController.run(
                 aroundCars: built.cars,
                 cameraNode: cameraNode,

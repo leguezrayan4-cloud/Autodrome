@@ -12,7 +12,7 @@ enum CinematicHeadlightController {
             light.intensity = 0
             light.spotInnerAngle = 12
             light.spotOuterAngle = 30
-            light.falloffExponent = 2
+            light.attenuationFalloffExponent = 2
             light.attenuationStartDistance = 0.25
             light.attenuationEndDistance = 8
             light.castsShadow = false

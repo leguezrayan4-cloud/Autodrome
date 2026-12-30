@@ -10,9 +10,10 @@ struct LaunchScreenView: View {
     @State private var logoGlow = false
     @State private var fadeOutEverything = false
     @State private var cinematicError: String?
+    @State private var scheduledWorkItems: [DispatchWorkItem] = []
 
-    // Tunable timings (seconds). Total runtime ≈ 8.3s, inside the
-    // requested 6–10s window.
+    // Tunable timings (seconds). Total runtime = 6.0 + 2.2 + 0.8 + 0.1 = 9.1s,
+    // inside the requested 6–10s window.
     private let cinematicDuration: Double = 7.5
     private let logoAppearDelay: Double = 6.0
     private let logoHoldDuration: Double = 2.2
@@ -21,9 +22,10 @@ struct LaunchScreenView: View {
     var body: some View {
         ZStack {
             CinematicCarSceneView(duration: cinematicDuration) { error in
+                cancelScheduledSequence()
                 cinematicError = error
             }
-                .ignoresSafeArea()
+            .ignoresSafeArea()
 
             if showLogo && cinematicError == nil {
                 LogoRevealView(glow: logoGlow)
@@ -41,10 +43,14 @@ struct LaunchScreenView: View {
             }
         }
         .onAppear(perform: scheduleSequence)
+        .onDisappear(perform: cancelScheduledSequence)
     }
 
     private func scheduleSequence() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + logoAppearDelay) {
+        cancelScheduledSequence()
+
+        let logoItem = DispatchWorkItem {
+            guard cinematicError == nil else { return }
             withAnimation(.easeOut(duration: 0.9)) {
                 showLogo = true
             }
@@ -54,7 +60,7 @@ struct LaunchScreenView: View {
         }
 
         let fadeStart = logoAppearDelay + logoHoldDuration
-        DispatchQueue.main.asyncAfter(deadline: .now() + fadeStart) {
+        let fadeItem = DispatchWorkItem {
             guard cinematicError == nil else { return }
             withAnimation(.easeIn(duration: fadeOutDuration)) {
                 fadeOutEverything = true
@@ -62,11 +68,23 @@ struct LaunchScreenView: View {
         }
 
         let finish = fadeStart + fadeOutDuration + 0.1
-        DispatchQueue.main.asyncAfter(deadline: .now() + finish) {
+        let finishItem = DispatchWorkItem {
             if cinematicError == nil {
                 onFinished()
             }
         }
+
+        scheduledWorkItems = [logoItem, fadeItem, finishItem]
+        DispatchQueue.main.asyncAfter(deadline: .now() + logoAppearDelay, execute: logoItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + fadeStart, execute: fadeItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + finish, execute: finishItem)
+    }
+
+    private func cancelScheduledSequence() {
+        for item in scheduledWorkItems {
+            item.cancel()
+        }
+        scheduledWorkItems.removeAll()
     }
 
     private func loadErrorView(_ error: String) -> some View {

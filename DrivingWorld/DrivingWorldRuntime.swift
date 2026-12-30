@@ -80,12 +80,14 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
         let wheels = (0..<4).map { index -> SCNPhysicsVehicleWheel in
             let front = index < 2
             let side: Float = index.isMultiple(of: 2) ? -1 : 1
-            let wheel = SCNPhysicsVehicleWheel(
-                chassisConnectionPosition: SCNVector3(
-                    side * 0.72,
-                    -0.16,
-                    front ? 1.28 : -1.24
-                )
+            let wheelNode = SCNNode()
+            wheelNode.name = "physicsWheel-\(index)"
+            chassis.addChildNode(wheelNode)
+            let wheel = SCNPhysicsVehicleWheel(node: wheelNode)
+            wheel.connectionPosition = SCNVector3(
+                side * 0.72,
+                -0.16,
+                front ? 1.28 : -1.24
             )
             wheel.isFrontWheel = front
             wheel.radius = 0.36
@@ -114,8 +116,9 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
         let currentControls = controls
         inputLock.unlock()
 
-        vehicle.setSteeringAngle(currentControls.steering * 0.42, forWheelAt: 0)
-        vehicle.setSteeringAngle(currentControls.steering * 0.42, forWheelAt: 1)
+        let steeringAngle = CGFloat(currentControls.steering * 0.42)
+        vehicle.setSteeringAngle(steeringAngle, forWheelAt: 0)
+        vehicle.setSteeringAngle(steeringAngle, forWheelAt: 1)
 
         let engineForce: CGFloat = currentControls.throttle && !currentControls.brake ? 3_600 : 0
         let brakingForce: CGFloat = currentControls.brake ? 3_200 : 0

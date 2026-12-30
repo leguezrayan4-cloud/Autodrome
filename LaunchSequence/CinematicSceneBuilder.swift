@@ -19,7 +19,7 @@ enum CinematicSceneBuilder {
 
     private static func addFloor(to scene: SCNScene) {
         let floor = SCNFloor()
-        floor.reflectivity = 0.35
+        floor.reflectivity = 0.22
         floor.reflectionFalloffEnd = 12
 
         let material = SCNMaterial()
@@ -35,7 +35,7 @@ enum CinematicSceneBuilder {
         // Key light: warm spot, casts shadows, gives the "showroom" feel.
         let key = SCNLight()
         key.type = .spot
-        key.intensity = 1400
+        key.intensity = 1050
         key.color = UIColor(red: 1.0, green: 0.85, blue: 0.7, alpha: 1.0)
         key.spotInnerAngle = 20
         key.spotOuterAngle = 55
@@ -51,7 +51,7 @@ enum CinematicSceneBuilder {
         // Rim light: cool directional, separates the cars from the background.
         let rim = SCNLight()
         rim.type = .directional
-        rim.intensity = 500
+        rim.intensity = 350
         rim.color = UIColor(red: 0.4, green: 0.6, blue: 1.0, alpha: 1.0)
         let rimNode = SCNNode()
         rimNode.light = rim
@@ -80,6 +80,10 @@ enum CinematicSceneBuilder {
         var carNodes: [SCNNode] = []
         for (definition, placement) in zip(CarDefinition.signatureThree, layout) {
             let car = try CarFactory.makeCar(for: definition)
+            CinematicHeadlightController.install(
+                on: car,
+                at: definition.headlightPositions
+            )
             car.position = placement.position
             car.eulerAngles.y = placement.yaw
             scene.rootNode.addChildNode(car)
@@ -92,9 +96,10 @@ enum CinematicSceneBuilder {
         let camera = SCNCamera()
         camera.fieldOfView = 36
         camera.wantsHDR = true
-        camera.wantsExposureAdaptation = true
-        camera.bloomIntensity = 0.6
-        camera.bloomThreshold = 0.75
+        camera.wantsExposureAdaptation = false
+        camera.exposureOffset = -0.35
+        camera.bloomIntensity = 0.18
+        camera.bloomThreshold = 1.1
 
         let node = SCNNode()
         node.name = cameraNodeName

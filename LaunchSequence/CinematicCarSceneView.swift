@@ -40,6 +40,19 @@ struct CinematicCarSceneView: UIViewRepresentable {
                 cameraNode: cameraNode,
                 totalDuration: duration
             )
+            CinematicHeadlightController.animate(on: built.cars, duration: duration)
+            do {
+                try CinematicAudioController.run(
+                    scene: built.scene,
+                    cars: built.cars,
+                    cameraNode: cameraNode
+                )
+            } catch {
+                let onError = onError
+                DispatchQueue.main.async {
+                    onError(error.localizedDescription)
+                }
+            }
         } catch {
             view.scene = SCNScene()
             let onError = onError

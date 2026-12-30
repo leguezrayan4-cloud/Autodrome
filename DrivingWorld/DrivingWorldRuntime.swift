@@ -89,7 +89,6 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
                 -0.16,
                 front ? 1.28 : -1.24
             )
-            wheel.isFrontWheel = front
             wheel.radius = 0.36
             wheel.suspensionStiffness = 55
             wheel.suspensionCompression = 4.4

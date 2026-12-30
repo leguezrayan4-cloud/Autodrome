@@ -61,6 +61,9 @@ jobs:
                 - path: Resources/Vehicles
                   type: folder
                   buildPhase: resources
+                - path: Resources/Audio
+                  type: folder
+                  buildPhase: resources
 
               settings:
                 base:
@@ -103,7 +106,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Verify vehicle models in app bundle
+      - name: Verify cinematic resources in app bundle
         run: |
           APP=$(find build/Build/Products/Release-iphoneos \
             -maxdepth 1 -name "*.app" -print -quit)
@@ -113,13 +116,20 @@ jobs:
             exit 1
           fi
 
-          for MODEL in \
-            2019_Chevrolet_Corvette_C8_Stingray.usdz \
-            lexus_lfa_patrol.usdz \
-            mclaren_solus_gt.usdz \
-            ATTRIBUTIONS.md; do
-            if ! find "$APP" -name "$MODEL" -print -quit | grep -q .; then
-              echo "Ressource de cinématique absente de l'application : $MODEL"
+          for RESOURCE in \
+            Vehicles/2019_Chevrolet_Corvette_C8_Stingray.usdz \
+            Vehicles/lexus_lfa_patrol.usdz \
+            Vehicles/mclaren_solus_gt.usdz \
+            Vehicles/ATTRIBUTIONS.md \
+            Audio/corvette_v8_engine.wav \
+            Audio/lexus_lfa_v10_engine.wav \
+            Audio/mclaren_solus_v10_engine.wav \
+            Audio/mechanical_cues.wav \
+            Audio/camera_orbit_whooshes.wav \
+            Audio/showroom_ambience.wav \
+            Audio/ATTRIBUTIONS.md; do
+            if [ ! -s "$APP/$RESOURCE" ]; then
+              echo "Ressource de cinématique absente ou vide : $RESOURCE"
               exit 1
             fi
           done

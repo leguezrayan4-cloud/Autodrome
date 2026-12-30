@@ -14,72 +14,74 @@ workflows:
           xcodebuild -version
           sw_vers
 
-      - name: Install XcodeGen and generate project
+      - name: Install XcodeGen
         script: |
-          if [ -f project.yml ]; then
+          if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
-            xcodegen generate
           fi
+          xcodegen --version
 
-      - name: Detect Xcode project
+      - name: Create Xcode project configuration
         script: |
-          PROJECT=$(find . -maxdepth 4 -name "*.xcodeproj" -print -quit)
-          WORKSPACE=$(find . -maxdepth 4 -name "*.xcworkspace" -print -quit)
+          cat > project.yml <<'YAML'
+          name: AUTODROME
 
-          if [ -n "$WORKSPACE" ]; then
-            echo "PROJECT_TYPE=workspace" >> "$CM_ENV"
-            echo "PROJECT_PATH=$WORKSPACE" >> "$CM_ENV"
-          elif [ -n "$PROJECT" ]; then
-            echo "PROJECT_TYPE=project" >> "$CM_ENV"
-            echo "PROJECT_PATH=$PROJECT" >> "$CM_ENV"
-          else
-            echo "Aucun projet Xcode trouvé."
+          options:
+            bundleIdPrefix: com.autodrome
+            deploymentTarget:
+              iOS: "16.0"
+
+          targets:
+            AUTODROME:
+              type: application
+              platform: iOS
+
+              sources:
+                - path: App
+                - path: Core
+                - path: LaunchSequence
+                - path: Supporting
+
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.autodrome.ios
+                  PRODUCT_NAME: AUTODROME
+                  IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  GENERATE_INFOPLIST_FILE: YES
+                  CODE_SIGNING_ALLOWED: NO
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+          YAML
+
+          echo "Configuration Xcode créée."
+
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+
+          if [ ! -d "AUTODROME.xcodeproj" ]; then
+            echo "Échec de la génération du projet Xcode."
             exit 1
           fi
 
-      - name: Detect scheme
+          echo "Projet AUTODROME.xcodeproj créé."
+
+      - name: Verify project and scheme
         script: |
-          if [ "$PROJECT_TYPE" = "workspace" ]; then
-            xcodebuild -list -json \
-              -workspace "$PROJECT_PATH" > schemes.json
-          else
-            xcodebuild -list -json \
-              -project "$PROJECT_PATH" > schemes.json
-          fi
-
-          SCHEME=$(python3 -c '
-          import json
-          d = json.load(open("schemes.json"))
-          key = "workspace" if "workspace" in d else "project"
-          schemes = d[key].get("schemes", [])
-          if not schemes:
-              raise SystemExit("Aucun scheme partagé trouvé.")
-          print(schemes[0])
-          ')
-
-          echo "SCHEME=$SCHEME" >> "$CM_ENV"
+          xcodebuild -list -project AUTODROME.xcodeproj
 
       - name: Build AUTODROME
         script: |
-          if [ "$PROJECT_TYPE" = "workspace" ]; then
-            xcodebuild \
-              -workspace "$PROJECT_PATH" \
-              -scheme "$SCHEME" \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              build
-          else
-            xcodebuild \
-              -project "$PROJECT_PATH" \
-              -scheme "$SCHEME" \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO \
-              build
-          fi
+          xcodebuild \
+            -project AUTODROME.xcodeproj \
+            -scheme AUTODROME \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
 
       - name: Create unsigned IPA
         script: |
@@ -87,13 +89,16 @@ workflows:
             -maxdepth 1 -name "*.app" -print -quit)
 
           if [ -z "$APP" ]; then
-            echo "Application .app introuvable."
+            echo "Application AUTODROME introuvable."
             exit 1
           fi
 
           mkdir -p Payload
           cp -R "$APP" Payload/
+
           zip -r AUTODROME.ipa Payload
+
+          echo "IPA AUTODROME créé avec succès."
 
     artifacts:
       - AUTODROME.ipa

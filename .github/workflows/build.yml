@@ -51,6 +51,7 @@ jobs:
                 - path: App
                 - path: Core
                 - path: LaunchSequence
+                - path: MainMenu
                 - path: Supporting
 
               settings:

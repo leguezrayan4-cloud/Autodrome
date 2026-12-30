@@ -121,10 +121,18 @@ workflows:
           mkdir -p Payload
           cp -R "$APP" Payload/
 
-          zip -r AUTODROME.ipa Payload
+          rm -f AUTODROME.ipa
+          if ! zip -r AUTODROME.ipa Payload; then
+            echo "Échec de la création de AUTODROME.ipa."
+            exit 1
+          fi
+
+          if [ ! -s AUTODROME.ipa ]; then
+            echo "AUTODROME.ipa est absent ou vide."
+            exit 1
+          fi
 
           echo "IPA AUTODROME créé avec succès."
 
     artifacts:
       - AUTODROME.ipa
-      - build/Build/Products/Release-iphoneos/*.app

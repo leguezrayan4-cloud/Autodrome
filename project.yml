@@ -13,8 +13,12 @@ targets:
     sources:
       - path: App
       - path: Camera
+      - path: Collection
       - path: Core
+      - path: Customization
+      - path: Dealership
       - path: DrivingWorld
+      - path: Economy
       - path: Garage
       - path: LaunchSequence
       - path: Lobby
@@ -25,13 +29,7 @@ targets:
       - path: Supporting
       - path: Upgrades
       - path: VehicleData
-      - path: Resources/Vehicles
-        type: folder
-        buildPhase: resources
-      - path: Resources/Audio
-        type: folder
-        buildPhase: resources
-      - path: Resources/AppIcons/AppIcons.xcassets
+      - path: Workshop
 
     settings:
       base:
@@ -42,8 +40,5 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGNING_ALLOWED: NO
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIcon01 AppIcon02 AppIcon03 AppIcon04 AppIcon05 AppIcon06 AppIcon07 AppIcon08"
-        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

@@ -48,8 +48,11 @@ final class DrivingWorldRuntime: NSObject, SCNSceneRendererDelegate {
         self.onSaveError = onSaveError
 
         let spec = VehicleCatalog.spec(for: definition)
-        let upgrades = profileStore.upgrades(for: definition.id)
-        let computedPhysics = ComputedVehiclePhysics.compute(base: spec.basePhysics, loadout: upgrades)
+        let profile = profileStore.loadProfile()
+        let owned = profile.ownedVehicles.first(where: { $0.vehicleSpecID == definition.id })
+        let upgrades = owned?.upgrades ?? profileStore.upgrades(for: definition.id)
+        let tuning = owned?.tuning ?? .balanced
+        let computedPhysics = ComputedVehiclePhysics.compute(base: spec.basePhysics, loadout: upgrades, tuning: tuning)
         self.physics = computedPhysics
 
         let scene = DrivingWorldSceneBuilder.buildScene()

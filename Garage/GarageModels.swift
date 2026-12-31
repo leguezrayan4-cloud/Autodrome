@@ -26,6 +26,60 @@ enum GarageTier: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// Propriété de garage possédable et améliorable par le joueur.
+struct GarageProperty: Identifiable, Codable, Equatable {
+    let id: String
+    var name: String
+    var districtName: String
+    var tier: GarageTier
+    var capacity: Int
+    var isUnlocked: Bool
+    /// Indique honnêtement si l'environnement 3D dédié de ce garage est réellement développé.
+    var is3DEnvironmentBuilt: Bool
+    var purchasePrice: Int
+    var upgradeLevel: Int
+    var upgradeCost: Int
+
+    static let defaults: [GarageProperty] = [
+        GarageProperty(
+            id: "garage-showroom-prive",
+            name: "Showroom Privé",
+            districtName: "Quartier Central",
+            tier: .starterShowroom,
+            capacity: 3,
+            isUnlocked: true,
+            is3DEnvironmentBuilt: true,
+            purchasePrice: 0,
+            upgradeLevel: 1,
+            upgradeCost: 65_000
+        ),
+        GarageProperty(
+            id: "garage-galerie-moderne",
+            name: "Galerie Moderne",
+            districtName: "Port & Corniche",
+            tier: .expandedGallery,
+            capacity: 5,
+            isUnlocked: false,
+            is3DEnvironmentBuilt: false,
+            purchasePrice: 240_000,
+            upgradeLevel: 1,
+            upgradeCost: 95_000
+        ),
+        GarageProperty(
+            id: "garage-collection-prestige",
+            name: "Collection Prestige",
+            districtName: "Collines Industrielles",
+            tier: .flagshipVault,
+            capacity: 6,
+            isUnlocked: false,
+            is3DEnvironmentBuilt: false,
+            purchasePrice: 680_000,
+            upgradeLevel: 1,
+            upgradeCost: 145_000
+        )
+    ]
+}
+
 /// Position et orientation d'un emplacement fixe dans le garage 3D.
 struct GarageSlot: Identifiable, Codable, Equatable {
     let id: String
@@ -48,6 +102,8 @@ struct GarageSlot: Identifiable, Codable, Equatable {
     var worldYaw: Float {
         Float(yaw)
     }
+
+    static let maxSupportedCapacity = 6
 
     /// Disposition par défaut du showroom privé (3 emplacements bien espacés).
     static let starterSlots: [GarageSlot] = [
@@ -91,12 +147,56 @@ struct GarageSlot: Identifiable, Codable, Equatable {
             cameraFOV: 38
         )
     ]
+
+    /// Emplacements additionnels débloqués lors de l'agrandissement d'un garage.
+    static let extendedSlots: [GarageSlot] = starterSlots + [
+        GarageSlot(
+            id: "slot-rear-left",
+            displayLabel: "Emplacement 4",
+            positionX: -4.8,
+            positionY: 0.0,
+            positionZ: -5.2,
+            yaw: 0.25,
+            cameraOffsetX: 2.6,
+            cameraOffsetY: 1.3,
+            cameraOffsetZ: 4.4,
+            cameraLookAtY: 0.6,
+            cameraFOV: 38
+        ),
+        GarageSlot(
+            id: "slot-rear-right",
+            displayLabel: "Emplacement 5",
+            positionX: 4.8,
+            positionY: 0.0,
+            positionZ: -5.2,
+            yaw: -0.25,
+            cameraOffsetX: -2.6,
+            cameraOffsetY: 1.3,
+            cameraOffsetZ: 4.4,
+            cameraLookAtY: 0.6,
+            cameraFOV: 38
+        ),
+        GarageSlot(
+            id: "slot-rear-center",
+            displayLabel: "Emplacement 6",
+            positionX: 0.0,
+            positionY: 0.0,
+            positionZ: -5.8,
+            yaw: 0.0,
+            cameraOffsetX: 2.8,
+            cameraOffsetY: 1.35,
+            cameraOffsetZ: 4.5,
+            cameraLookAtY: 0.62,
+            cameraFOV: 38
+        )
+    ]
+
+    static func slots(forCapacity capacity: Int) -> [GarageSlot] {
+        Array(extendedSlots.prefix(max(1, min(capacity, extendedSlots.count))))
+    }
 }
 
-/// Cible physique complète transmise au futur contrôleur de caméra du garage/lobby.
-///
-/// La caméra se déplace physiquement vers `worldPosition` (devant la voiture
-/// stationnée à son emplacement), sans jamais échanger les modèles au centre.
+/// Cible physique complète transmise au contrôleur de caméra du garage/lobby.
 struct GarageCameraTarget: Equatable {
     let vehicleID: String
     let slotID: String
@@ -125,7 +225,6 @@ struct GarageCameraTarget: Equatable {
         let ly = Float(slot.cameraOffsetY)
         let lz = Float(slot.cameraOffsetZ)
 
-        // Rotation du décalage caméra local vers le repère monde de l'emplacement.
         let wx = Float(slot.positionX) + lx * cosY + lz * sinY
         let wy = Float(slot.positionY) + ly
         let wz = Float(slot.positionZ) - lx * sinY + lz * cosY

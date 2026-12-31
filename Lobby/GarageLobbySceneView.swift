@@ -2,15 +2,12 @@ import SceneKit
 import SwiftUI
 
 /// Intègre la scène 3D du showroom/garage et synchronise le déplacement physique
-/// de la caméra, l'orbite tactile à un doigt, le zoom pincement et les interactions véhicule.
+/// de la caméra, l'orbite tactile à un doigt, le zoom pincement, l'exploration
+/// libre et les interactions véhicule.
 ///
-/// La construction de la scène (voitures + architecture + éclairage) est
-/// effectuée hors du thread principal : `makeUIView` retourne immédiatement
-/// une `SCNView` vide, puis la scène lui est assignée dès qu'elle est prête,
-/// sur le thread principal. Cela évite tout gel de l'interface pendant la
-/// préparation du garage, en particulier au tout premier chargement d'un
-/// modèle (le seul moment où le décodage USDZ est réellement coûteux, grâce
-/// au cache partagé de `VehicleModelCache`).
+/// Préserve intégralement les optimisations de chargement asynchrone,
+/// de cache partagé (`VehicleModelCache.shared`) et de suspension du rendu
+/// (`suspendRendering`) introduites lors de la Phase 1.
 struct GarageLobbySceneView: UIViewRepresentable {
     let parkedVehicles: [GarageParkedVehicle]
     let selectedVehicleID: String?
@@ -18,14 +15,8 @@ struct GarageLobbySceneView: UIViewRepresentable {
     var showroomController: VehicleShowroomController?
     var allowsOrbitGestures: Bool = true
     var idleOrbit: Bool = false
-    /// Quand `true`, cette scène n'est pas au premier plan (par exemple le
-    /// menu principal pendant que le Garage est ouvert au-dessus) : son
-    /// rendu continu et son orbite automatique sont suspendus pour ne pas
-    /// consommer de GPU/CPU inutilement pendant qu'une autre section lourde
-    /// est active. La scène et ses nœuds restent en mémoire et reprennent
-    /// exactement où ils en étaient dès que `suspendRendering` repasse à
-    /// `false`.
     var suspendRendering: Bool = false
+    var customizationPreview: VehicleCustomizationSnapshot?
     let onLoadErrors: ([String]) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -35,8 +26,8 @@ struct GarageLobbySceneView: UIViewRepresentable {
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
         view.backgroundColor = UIColor(red: 0.032, green: 0.036, blue: 0.046, alpha: 1.0)
-        view.antialiasingMode = .multisampling4X
-        view.preferredFramesPerSecond = 60
+        view.antialiasingMode = GraphicsQualityPreference.current().antialiasingMode
+        view.preferredFramesPerSecond = GraphicsQualityPreference.current().targetFPS
         view.allowsCameraControl = false
         view.rendersContinuously = !suspendRendering
 
@@ -53,22 +44,15 @@ struct GarageLobbySceneView: UIViewRepresentable {
         context.coordinator.pendingCameraTarget = cameraTarget
         context.coordinator.pendingSelectedVehicleID = selectedVehicleID
         context.coordinator.pendingParkedVehicleForFallback = parkedVehicles.first
+        context.coordinator.pendingCustomization = customizationPreview
         context.coordinator.showroomController = showroomController
 
-        // Construction de la scène hors du thread principal : aucune des
-        // opérations de `GarageSceneBuilder` ne touche une scène déjà
-        // attachée à un `SCNView` en cours de rendu, elle ne fait que
-        // construire un graphe de nœuds détaché. Seule l'assignation finale
-        // à la vue se fait sur le thread principal.
         let requestedVehicles = parkedVehicles
         let coordinator = context.coordinator
         DispatchQueue.global(qos: .userInitiated).async { [weak coordinator, weak view] in
             let built = GarageSceneBuilder.buildScene(parkedVehicles: requestedVehicles)
 
             DispatchQueue.main.async {
-                // La vue ou son coordinateur ont pu disparaître (section
-                // fermée) pendant que la construction tournait en arrière-
-                // plan : on ne doit alors plus rien modifier.
                 guard let coordinator, let view, !coordinator.isDismantled else { return }
                 coordinator.apply(built: built, to: view, onLoadErrors: onLoadErrors)
             }
@@ -79,16 +63,13 @@ struct GarageLobbySceneView: UIViewRepresentable {
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         uiView.rendersContinuously = !suspendRendering
-
         context.coordinator.showroomController = showroomController
 
         guard context.coordinator.isSceneReady else {
-            // La scène n'est pas encore construite : on mémorise les
-            // dernières valeurs demandées pour les appliquer dès que
-            // `apply(built:to:onLoadErrors:)` aura terminé.
             context.coordinator.pendingIdleOrbit = idleOrbit
             context.coordinator.pendingCameraTarget = cameraTarget
             context.coordinator.pendingSelectedVehicleID = selectedVehicleID
+            context.coordinator.pendingCustomization = customizationPreview
             return
         }
 
@@ -109,14 +90,29 @@ struct GarageLobbySceneView: UIViewRepresentable {
             }
         }
 
+        // Application en direct des personnalisations (clones de matériaux uniquement)
+        if let preview = customizationPreview,
+           let activeID = selectedVehicleID ?? cameraTarget?.vehicleID,
+           let node = context.coordinator.carNodes[activeID] {
+            if context.coordinator.lastAppliedCustomization != preview || context.coordinator.lastCustomizedVehicleID != activeID {
+                context.coordinator.lastAppliedCustomization = preview
+                context.coordinator.lastCustomizedVehicleID = activeID
+                let baseY = context.coordinator.baseCarY[activeID] ?? node.position.y
+                VehicleCustomizationApplier.apply(preview, to: node, basePositionY: baseY)
+            }
+        }
+
         if suspendRendering {
-            // Section non visible : l'orbite automatique n'a aucune raison
-            // de continuer à tourner pendant qu'elle n'est pas affichée.
             context.coordinator.cameraController?.stopIdleOrbit()
         } else if idleOrbit {
             context.coordinator.cameraController?.startIdleOrbit(speedRadPerSec: 0.14)
         } else {
             context.coordinator.cameraController?.stopIdleOrbit()
+        }
+
+        // Synchronise le contrôleur de déplacement libre si actif
+        if let controller = context.coordinator.cameraController {
+            context.coordinator.onControllerReady?(controller)
         }
     }
 
@@ -131,25 +127,23 @@ struct GarageLobbySceneView: UIViewRepresentable {
     final class Coordinator: NSObject {
         var cameraController: ShowroomCameraController?
         var carNodes: [String: SCNNode] = [:]
+        var baseCarY: [String: Float] = [:]
         var lastTarget: GarageCameraTarget?
         var lastVehicleID: String?
         var showroomController: VehicleShowroomController?
+        var onControllerReady: ((ShowroomCameraController) -> Void)?
 
-        /// `true` une fois que la scène construite en arrière-plan a été
-        /// appliquée à la vue. Avant cela, `updateUIView` ne fait que
-        /// mémoriser les dernières valeurs souhaitées.
+        var lastAppliedCustomization: VehicleCustomizationSnapshot?
+        var lastCustomizedVehicleID: String?
+
         private(set) var isSceneReady = false
-        /// `true` dès que la vue SwiftUI a été démontée : protège contre
-        /// un chargement qui se terminerait après la fermeture de la
-        /// section (le résultat est alors simplement ignoré).
         var isDismantled = false
 
         var pendingIdleOrbit = false
         var pendingCameraTarget: GarageCameraTarget?
         var pendingSelectedVehicleID: String?
-        /// Conserve la première voiture garée demandée au moment de la
-        /// construction, pour le calcul de la cible caméra de secours.
         var pendingParkedVehicleForFallback: GarageParkedVehicle?
+        var pendingCustomization: VehicleCustomizationSnapshot?
 
         private var lastPanTranslation: CGPoint = .zero
 
@@ -160,6 +154,9 @@ struct GarageLobbySceneView: UIViewRepresentable {
         ) {
             view.scene = built.scene
             carNodes = built.carNodes
+            for (id, node) in built.carNodes {
+                baseCarY[id] = node.position.y
+            }
 
             if !built.errors.isEmpty {
                 onLoadErrors(built.errors)
@@ -186,12 +183,19 @@ struct GarageLobbySceneView: UIViewRepresentable {
                 if pendingIdleOrbit {
                     cameraController.startIdleOrbit(speedRadPerSec: 0.14)
                 }
+                onControllerReady?(cameraController)
             }
 
             if let activeID = pendingSelectedVehicleID ?? pendingCameraTarget?.vehicleID,
                let node = built.carNodes[activeID],
                let spec = VehicleCatalog.spec(for: activeID) {
                 showroomController?.bind(carNode: node, spec: spec)
+                if let preview = pendingCustomization {
+                    let baseY = baseCarY[activeID] ?? node.position.y
+                    VehicleCustomizationApplier.apply(preview, to: node, basePositionY: baseY)
+                    lastAppliedCustomization = preview
+                    lastCustomizedVehicleID = activeID
+                }
             }
 
             isSceneReady = true
@@ -220,5 +224,51 @@ struct GarageLobbySceneView: UIViewRepresentable {
                 gesture.scale = 1.0
             }
         }
+    }
+}
+
+/// Préférence graphique persistée (iOS 16+) lue par `GarageLobbySceneView`.
+enum GraphicsQualityPreference: String, CaseIterable, Identifiable {
+    case eco
+    case balanced
+    case high
+
+    static let storageKey = "autodrome.graphics.quality"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .eco: return "Économique (30 FPS)"
+        case .balanced: return "Équilibré (60 FPS)"
+        case .high: return "Élevé (MSAA 4×)"
+        }
+    }
+
+    var targetFPS: Int {
+        switch self {
+        case .eco: return 30
+        case .balanced, .high: return 60
+        }
+    }
+
+    var antialiasingMode: SCNAntialiasingMode {
+        switch self {
+        case .eco: return .none
+        case .balanced: return .multisampling2X
+        case .high: return .multisampling4X
+        }
+    }
+
+    static func current() -> GraphicsQualityPreference {
+        guard let raw = UserDefaults.standard.string(forKey: storageKey),
+              let value = GraphicsQualityPreference(rawValue: raw) else {
+            return .balanced
+        }
+        return value
+    }
+
+    func save() {
+        UserDefaults.standard.set(rawValue, forKey: Self.storageKey)
     }
 }

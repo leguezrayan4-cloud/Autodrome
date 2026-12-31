@@ -2,20 +2,28 @@ import SwiftUI
 
 /// Showroom et lobby 3D interactif d'AUTODROME.
 ///
-/// Présente toutes les voitures stationnées à leurs emplacements fixes,
-/// la barre horizontale de sélection en bas, les angles de caméra d'inspection
-/// et les interactions mécaniques réelles sur le véhicule actif.
+/// Intègre la sélection horizontale, les angles de caméra d'inspection,
+/// les interactions mécaniques réelles, le statut honnête des ressources USDZ
+/// et l'accès rapide aux modules Phase 2 (Collection, Concessionnaire,
+/// Personnalisation, Atelier, Garages).
 struct GarageLobbyView: View {
     @Environment(\.dismiss) private var dismiss
-    // Même source de vérité que le menu principal : évite les instances
-    // concurrentes et toute incohérence de sélection, d'emplacement ou de
-    // position de caméra entre les deux sections (voir Étape 3, §5).
     @ObservedObject private var selectionCoordinator = GarageSelectionCoordinator.shared
+    @ObservedObject private var gameState = AutodromeGameState.shared
     @StateObject private var showroomController = VehicleShowroomController()
 
     @State private var activeViewpoint: ShowroomViewpoint = .hero
     @State private var showControls = true
     @State private var loadErrors: [String] = []
+    @State private var isCollectionPresented = false
+    @State private var isDealershipPresented = false
+    @State private var isCustomizationPresented = false
+    @State private var isWorkshopPresented = false
+    @State private var isGarageManagerPresented = false
+
+    private var anyModalPresented: Bool {
+        isCollectionPresented || isDealershipPresented || isCustomizationPresented || isWorkshopPresented || isGarageManagerPresented
+    }
 
     var body: some View {
         ZStack {
@@ -26,12 +34,28 @@ struct GarageLobbyView: View {
                 showroomController: showroomController,
                 allowsOrbitGestures: true,
                 idleOrbit: false,
+                suspendRendering: anyModalPresented,
+                customizationPreview: activeCustomization,
                 onLoadErrors: { loadErrors = $0 }
             )
             .ignoresSafeArea()
 
             VStack(spacing: 10) {
                 topBar
+
+                if !loadErrors.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "cube.transparent")
+                            .foregroundColor(.orange)
+                        Text("Ressources 3D absentes de l'archive légère — showroom actif en mode diagnostic.")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .overlay(Capsule().stroke(Color.orange.opacity(0.45), lineWidth: 1))
+                }
 
                 if let banner = showroomController.statusBanner {
                     Text(banner)
@@ -47,6 +71,9 @@ struct GarageLobbyView: View {
                 Spacer()
 
                 if showControls {
+                    quickModuleBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+
                     viewpointStrip
                         .transition(.move(edge: .bottom).combined(with: .opacity))
 
@@ -74,13 +101,29 @@ struct GarageLobbyView: View {
             showroomController.resetAllInteractions(silent: true)
             ShowroomAudioEngine.shared.stopAll()
         }
-        .alert("Chargement partiel du garage", isPresented: hasErrors) {
-            Button("OK", role: .cancel) {
-                loadErrors.removeAll()
-            }
-        } message: {
-            Text(loadErrors.joined(separator: "\n"))
+        .fullScreenCover(isPresented: $isCollectionPresented) {
+            CollectionView()
         }
+        .fullScreenCover(isPresented: $isDealershipPresented) {
+            DealershipView()
+        }
+        .fullScreenCover(isPresented: $isCustomizationPresented) {
+            CustomizationView(initialInstanceID: activeOwnedRecord?.instanceID)
+        }
+        .fullScreenCover(isPresented: $isWorkshopPresented) {
+            WorkshopView(initialInstanceID: activeOwnedRecord?.instanceID)
+        }
+        .fullScreenCover(isPresented: $isGarageManagerPresented) {
+            GarageManagerView()
+        }
+    }
+
+    private var activeOwnedRecord: OwnedVehicleRecord? {
+        gameState.ownedVehicle(forSpecID: selectionCoordinator.selectedVehicleID)
+    }
+
+    private var activeCustomization: VehicleCustomizationSnapshot? {
+        activeOwnedRecord?.customization
     }
 
     private var activeCameraTarget: GarageCameraTarget? {
@@ -113,9 +156,9 @@ struct GarageLobbyView: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundColor(.white)
                     HStack(spacing: 6) {
-                        Text("\(spec.category) • \(spec.year)")
+                        Text("\(gameState.activeGarage?.name ?? selectionCoordinator.tier.displayName) • \(CurrencyFormatter.format(gameState.balance))")
                             .font(.caption2)
-                            .foregroundColor(.white.opacity(0.68))
+                            .foregroundColor(.white.opacity(0.72))
                         if showroomController.engineRunning {
                             Text("• \(showroomController.currentRPM) tr/min")
                                 .font(.caption2.monospacedDigit().weight(.bold))
@@ -147,6 +190,36 @@ struct GarageLobbyView: View {
         }
         .padding(.horizontal, 18)
         .padding(.top, 14)
+    }
+
+    private var quickModuleBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                moduleChip(title: "Collection", icon: "square.grid.2x2.fill") { isCollectionPresented = true }
+                moduleChip(title: "Concession", icon: "building.2.fill") { isDealershipPresented = true }
+                moduleChip(title: "Personnaliser", icon: "paintbrush.fill") { isCustomizationPresented = true }
+                moduleChip(title: "Atelier", icon: "wrench.and.screwdriver.fill") { isWorkshopPresented = true }
+                moduleChip(title: "Garages", icon: "house.fill") { isGarageManagerPresented = true }
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    private func moduleChip(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                Text(title)
+                    .font(.caption2.weight(.bold))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(Color.red.opacity(0.24), in: Capsule())
+            .overlay(Capsule().stroke(Color.red.opacity(0.45), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 
     private var viewpointStrip: some View {
@@ -304,13 +377,6 @@ struct GarageLobbyView: View {
                 .onEnded { _ in
                     showroomController.setRevving(false)
                 }
-        )
-    }
-
-    private var hasErrors: Binding<Bool> {
-        Binding(
-            get: { !loadErrors.isEmpty },
-            set: { if !$0 { loadErrors.removeAll() } }
         )
     }
 }

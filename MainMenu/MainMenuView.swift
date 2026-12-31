@@ -2,29 +2,36 @@ import SwiftUI
 
 /// Menu principal immersif d'AUTODROME.
 ///
-/// S'ouvre sur le showroom 3D vivant avec une transition mécanique progressive
-/// et une navigation par grandes cartes horizontales.
+/// S'ouvre sur le showroom 3D vivant avec transition mécanique, affichage
+/// du solde/niveau joueur et cartes horizontales reliées aux vrais systèmes Phase 2.
 struct MainMenuView: View {
-    // Source de vérité unique et partagée pour la sélection des véhicules :
-    // le menu principal et le Garage lisent et modifient le même
-    // coordinateur, ce qui évite toute désynchronisation (voiture
-    // sélectionnée, emplacements, voile caméra) entre les deux sections.
     @ObservedObject private var selectionCoordinator = GarageSelectionCoordinator.shared
+    @ObservedObject private var gameState = AutodromeGameState.shared
     @StateObject private var thumbnailCache = VehicleThumbnailCache.shared
 
     @State private var pendingSection: MenuSection?
     @State private var isSettingsPresented = false
     @State private var isDrivingPresented = false
     @State private var isGaragePresented = false
+    @State private var isCollectionPresented = false
+    @State private var isDealershipPresented = false
+    @State private var isCustomizationPresented = false
+    @State private var isWorkshopPresented = false
+    @State private var isGarageManagerPresented = false
     @State private var loadErrors: [String] = []
 
     @State private var headerRevealed = false
     @State private var sweepProgress: CGFloat = 0
     @State private var cardsRevealed = false
 
+    private var anyModalOpen: Bool {
+        isGaragePresented || isDrivingPresented || isCollectionPresented ||
+        isDealershipPresented || isCustomizationPresented || isWorkshopPresented ||
+        isGarageManagerPresented || isSettingsPresented
+    }
+
     var body: some View {
         ZStack {
-            // Showroom 3D vivant derrière le menu principal
             GarageLobbySceneView(
                 parkedVehicles: selectionCoordinator.parkedVehicles,
                 selectedVehicleID: selectionCoordinator.selectedVehicleID,
@@ -32,21 +39,16 @@ struct MainMenuView: View {
                 showroomController: nil,
                 allowsOrbitGestures: false,
                 idleOrbit: true,
-                // Une autre section 3D lourde est ouverte par-dessus le menu
-                // (Garage ou Conduite) : son propre rendu continu doit être
-                // suspendu pendant ce temps pour ne pas faire tourner deux
-                // scènes lourdes en parallèle.
-                suspendRendering: isGaragePresented || isDrivingPresented,
+                suspendRendering: anyModalOpen,
                 onLoadErrors: { loadErrors = $0 }
             )
             .ignoresSafeArea()
 
-            // Voile cinématique discret pour préserver la lisibilité
             LinearGradient(
                 colors: [
-                    Color.black.opacity(0.62),
-                    Color.black.opacity(0.18),
-                    Color.black.opacity(0.84)
+                    Color.black.opacity(0.64),
+                    Color.black.opacity(0.20),
+                    Color.black.opacity(0.86)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -61,7 +63,6 @@ struct MainMenuView: View {
                     .opacity(headerRevealed ? 1 : 0)
                     .offset(y: headerRevealed ? 0 : -18)
 
-                // Liseré lumineux de transition mécanique
                 Rectangle()
                     .fill(
                         LinearGradient(
@@ -80,10 +81,18 @@ struct MainMenuView: View {
 
                 if let active = selectionCoordinator.selectedVehicleSpec {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(active.category.uppercased())
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(2.2)
-                            .foregroundColor(.red.opacity(0.95))
+                        HStack(spacing: 8) {
+                            Text(active.category.uppercased())
+                                .font(.system(size: 10, weight: .bold))
+                                .tracking(2.2)
+                                .foregroundColor(.red.opacity(0.95))
+                            if !VehicleResourceAvailability.hasUSZModel(resourceName: active.modelResourceName) {
+                                Text("• RESSOURCE 3D ABSENTE")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .tracking(1.4)
+                                    .foregroundColor(.orange)
+                            }
+                        }
                         Text(active.displayName)
                             .font(.system(size: 28, weight: .heavy, design: .rounded))
                             .foregroundColor(.white)
@@ -94,7 +103,6 @@ struct MainMenuView: View {
                     .offset(y: cardsRevealed ? 0 : 12)
                 }
 
-                // Navigation principale par grandes cartes horizontales
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 16) {
                         ForEach(Array(MenuSection.allCases.enumerated()), id: \.element.id) { index, section in
@@ -108,7 +116,7 @@ struct MainMenuView: View {
                             .offset(x: cardsRevealed ? 0 : 34)
                             .animation(
                                 .spring(response: 0.56, dampingFraction: 0.84)
-                                    .delay(Double(min(index, 5)) * 0.055),
+                                    .delay(Double(min(index, 5)) * 0.05),
                                 value: cardsRevealed
                             )
                         }
@@ -132,19 +140,18 @@ struct MainMenuView: View {
         .alert(item: $pendingSection) { section in
             Alert(
                 title: Text(section.title),
-                message: Text("Bientôt disponible — cette section sera développée à une prochaine étape."),
+                message: Text("Bientôt disponible — cette section sera développée à une prochaine phase."),
                 dismissButton: .default(Text("OK"))
             )
         }
-        .fullScreenCover(isPresented: $isSettingsPresented) {
-            GameSettingsView()
-        }
-        .fullScreenCover(isPresented: $isDrivingPresented) {
-            DrivingWorldEntryView()
-        }
-        .fullScreenCover(isPresented: $isGaragePresented) {
-            GarageLobbyView()
-        }
+        .fullScreenCover(isPresented: $isSettingsPresented) { GameSettingsView() }
+        .fullScreenCover(isPresented: $isDrivingPresented) { DrivingWorldEntryView() }
+        .fullScreenCover(isPresented: $isGaragePresented) { GarageLobbyView() }
+        .fullScreenCover(isPresented: $isCollectionPresented) { CollectionView() }
+        .fullScreenCover(isPresented: $isDealershipPresented) { DealershipView() }
+        .fullScreenCover(isPresented: $isCustomizationPresented) { CustomizationView() }
+        .fullScreenCover(isPresented: $isWorkshopPresented) { WorkshopView() }
+        .fullScreenCover(isPresented: $isGarageManagerPresented) { GarageManagerView() }
     }
 
     private var header: some View {
@@ -156,13 +163,21 @@ struct MainMenuView: View {
                     .foregroundColor(.white)
                     .shadow(color: .red.opacity(0.45), radius: 14)
 
-                Text("\(selectionCoordinator.tier.displayName.uppercased()) • \(selectionCoordinator.parkedVehicles.count) VÉHICULES")
+                Text("NIV. \(gameState.level) • \(gameState.ownedVehicles.count) VÉHICULES • \(gameState.activeGarage?.name.uppercased() ?? "GARAGE")")
                     .font(.system(size: 10, weight: .semibold))
-                    .tracking(2)
-                    .foregroundColor(.white.opacity(0.62))
+                    .tracking(1.6)
+                    .foregroundColor(.white.opacity(0.68))
             }
 
             Spacer()
+
+            Text(CurrencyFormatter.format(gameState.balance))
+                .font(.subheadline.monospacedDigit().weight(.heavy))
+                .foregroundColor(.green)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.56), in: Capsule())
+                .overlay(Capsule().stroke(Color.green.opacity(0.35), lineWidth: 1))
 
             Button {
                 isSettingsPresented = true
@@ -188,26 +203,21 @@ struct MainMenuView: View {
     private func handleSelection(_ section: MenuSection) {
         ShowroomAudioEngine.shared.playMechanicalCue()
         switch section {
-        case .garage:
-            isGaragePresented = true
-        case .openWorld:
-            isDrivingPresented = true
-        case .settings:
-            isSettingsPresented = true
-        default:
-            pendingSection = section
+        case .garage: isGaragePresented = true
+        case .collection: isCollectionPresented = true
+        case .dealerships: isDealershipPresented = true
+        case .customization: isCustomizationPresented = true
+        case .upgrades: isWorkshopPresented = true
+        case .garages: isGarageManagerPresented = true
+        case .openWorld: isDrivingPresented = true
+        case .settings: isSettingsPresented = true
+        default: pendingSection = section
         }
     }
 
     private func runMechanicalEntrance() {
-        withAnimation(.easeOut(duration: 0.45)) {
-            headerRevealed = true
-        }
-        withAnimation(.easeInOut(duration: 0.65).delay(0.12)) {
-            sweepProgress = 1.0
-        }
-        withAnimation(.easeOut(duration: 0.5).delay(0.24)) {
-            cardsRevealed = true
-        }
+        withAnimation(.easeOut(duration: 0.45)) { headerRevealed = true }
+        withAnimation(.easeInOut(duration: 0.65).delay(0.12)) { sweepProgress = 1.0 }
+        withAnimation(.easeOut(duration: 0.5).delay(0.24)) { cardsRevealed = true }
     }
 }

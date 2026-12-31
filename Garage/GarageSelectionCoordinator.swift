@@ -3,23 +3,9 @@ import Foundation
 
 /// Coordinateur de sélection des voitures réellement stationnées dans le garage 3D.
 ///
-/// Prêt pour la barre horizontale du lobby (Étape 4) :
-/// - Chaque case correspond à un `GarageParkedVehicle` ayant son emplacement fixe.
-/// - Toucher une case émet une `GarageCameraTarget` pour déplacer physiquement
-///   et progressivement la caméra vers la voiture sélectionnée.
-/// - Les autres voitures restent stationnées à leurs emplacements respectifs.
+/// Source de vérité unique (`shared`) partagée entre le menu principal, le showroom
+/// et la gestion de collection/garages.
 final class GarageSelectionCoordinator: ObservableObject {
-    /// Source de vérité unique partagée par toutes les sections qui
-    /// affichent ou modifient la sélection de véhicule (menu principal,
-    /// Garage/Lobby, et toute section future qui en aurait besoin).
-    ///
-    /// Avant l'Étape 3, `GarageLobbyView` recréait sa propre instance de ce
-    /// coordinateur à chaque ouverture du Garage, indépendante de celle du
-    /// menu principal : la voiture sélectionnée, les emplacements et la
-    /// cible de caméra pouvaient donc diverger entre les deux sections, ou
-    /// revenir à un état obsolète en quittant le Garage. `shared` élimine
-    /// ce risque en garantissant une seule instance vivante pour toute la
-    /// session de l'application.
     static let shared = GarageSelectionCoordinator()
 
     @Published private(set) var tier: GarageTier
@@ -27,7 +13,6 @@ final class GarageSelectionCoordinator: ObservableObject {
     @Published private(set) var selectedVehicleID: String
     @Published private(set) var activeCameraTarget: GarageCameraTarget?
 
-    /// Callback optionnel pour relier directement le futur contrôleur de caméra 3D.
     var onCameraTargetChanged: ((GarageCameraTarget) -> Void)?
 
     private let saveStore: AutodromeSaveStore
@@ -37,7 +22,7 @@ final class GarageSelectionCoordinator: ObservableObject {
         let profile = saveStore.loadProfile()
         self.tier = profile.garageTier
 
-        let slots = GarageSlot.starterSlots
+        let slots = GarageSlot.extendedSlots
         var parked: [GarageParkedVehicle] = []
         for (index, vehicle) in VehicleCatalog.activeVehicles.enumerated() {
             let assignedSlotID = profile.garageSlotAssignments[vehicle.id]
@@ -60,7 +45,25 @@ final class GarageSelectionCoordinator: ObservableObject {
         VehicleCatalog.spec(for: selectedVehicleID)
     }
 
-    /// Sélectionne une voiture présente dans le garage et met à jour la cible caméra.
+    /// Recharge les emplacements depuis la sauvegarde après un transfert ou un achat.
+    func reloadFromStore() {
+        let profile = saveStore.loadProfile()
+        tier = profile.garageTier
+        let slots = GarageSlot.extendedSlots
+        var updated: [GarageParkedVehicle] = []
+        for (index, vehicle) in VehicleCatalog.activeVehicles.enumerated() {
+            let assignedSlotID = profile.garageSlotAssignments[vehicle.id]
+            let slot = slots.first(where: { $0.id == assignedSlotID })
+                ?? slots[index % slots.count]
+            updated.append(GarageParkedVehicle(vehicleID: vehicle.id, slot: slot))
+        }
+        parkedVehicles = updated
+        if let target = computeCameraTarget(for: selectedVehicleID) {
+            activeCameraTarget = target
+            onCameraTargetChanged?(target)
+        }
+    }
+
     func selectVehicle(id vehicleID: String, persist: Bool = true) {
         guard parkedVehicles.contains(where: { $0.vehicleID == vehicleID }) else {
             return
@@ -77,9 +80,8 @@ final class GarageSelectionCoordinator: ObservableObject {
         }
     }
 
-    /// Assigne explicitement un emplacement sauvegardé à une voiture.
     func assignSlot(vehicleID: String, slotID: String) {
-        guard let slot = GarageSlot.starterSlots.first(where: { $0.id == slotID }),
+        guard let slot = GarageSlot.extendedSlots.first(where: { $0.id == slotID }),
               let index = parkedVehicles.firstIndex(where: { $0.vehicleID == vehicleID }) else {
             return
         }

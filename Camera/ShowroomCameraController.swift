@@ -4,7 +4,8 @@ import SceneKit
 /// Contrôleur de caméra physique pour le showroom et le lobby du garage 3D.
 ///
 /// Gère les transitions fluides entre véhicules, les angles d'inspection,
-/// l'orbite manuelle à un doigt, le zoom pincement et la rotation lente de vitrine.
+/// l'orbite manuelle à un doigt, le zoom pincement, l'exploration libre
+/// (sans avatar) et la rotation lente de vitrine.
 final class ShowroomCameraController {
     static let cameraNodeName = "garageLobbyCamera"
 
@@ -13,11 +14,6 @@ final class ShowroomCameraController {
     private let moveActionKey = "showroomCameraTransition"
     private let orbitActionKey = "showroomCameraIdleOrbit"
 
-    /// Vitesse de l'orbite actuellement en cours, `nil` si aucune orbite
-    /// n'est active. Permet à `startIdleOrbit` d'être idempotent : un appel
-    /// répété avec la même vitesse (typiquement depuis `updateUIView`, qui
-    /// peut être invoqué très fréquemment par SwiftUI) ne relance pas
-    /// l'action, il laisse l'orbite déjà en cours continuer sans heurt.
     private var activeIdleOrbitSpeed: Float?
     private var currentLookAt: SCNVector3
     private var orbitRadius: Float = 5.2
@@ -25,9 +21,17 @@ final class ShowroomCameraController {
     private var orbitElevation: Float = 0.24
 
     private let minRadius: Float = 2.4
-    private let maxRadius: Float = 9.2
+    private let maxRadius: Float = 9.8
     private let minElevation: Float = 0.08
     private let maxElevation: Float = 1.18
+
+    // Bornes physiques du showroom pour le déplacement libre sans clipping mural.
+    private let roomMinX: Float = -11.4
+    private let roomMaxX: Float = 11.4
+    private let roomMinY: Float = 0.45
+    private let roomMaxY: Float = 4.95
+    private let roomMinZ: Float = -7.0
+    private let roomMaxZ: Float = 11.0
 
     init(scene: SCNScene, initialTarget: GarageCameraTarget) {
         let camera = SCNCamera()
@@ -64,7 +68,6 @@ final class ShowroomCameraController {
 
     var node: SCNNode { cameraNode }
 
-    /// Déplace la caméra de façon cinématique vers l'emplacement réel de la voiture choisie.
     func transition(to target: GarageCameraTarget, duration: TimeInterval = 0.95) {
         cameraNode.removeAction(forKey: moveActionKey)
         cancelIdleOrbitTracking()
@@ -104,7 +107,7 @@ final class ShowroomCameraController {
         syncSphericalCoordinates(from: target.cameraWorldPosition, lookAt: target.lookAtWorldPosition)
     }
 
-    /// Rotation orbitale fluide à un doigt autour du véhicule actif.
+    /// Rotation orbitale fluide à un doigt autour du point d'attention actuel.
     func applyOrbitDelta(deltaX: Float, deltaY: Float) {
         cameraNode.removeAction(forKey: moveActionKey)
         cancelIdleOrbitTracking()
@@ -115,7 +118,41 @@ final class ShowroomCameraController {
         updateCameraPositionFromOrbit()
     }
 
-    /// Zoom pincement avec limites anti-clipping.
+    /// Déplacement libre dans le showroom 3D (sans avatar), borné par l'architecture.
+    func applyFreeMove(forward: Float, strafe: Float, vertical: Float = 0) {
+        cameraNode.removeAction(forKey: moveActionKey)
+        cancelIdleOrbitTracking()
+        lookAtNode.removeAction(forKey: moveActionKey)
+
+        let dirX = currentLookAt.x - cameraNode.position.x
+        let dirZ = currentLookAt.z - cameraNode.position.z
+        let len = max(sqrt(dirX * dirX + dirZ * dirZ), 0.001)
+        let fx = dirX / len
+        let fz = dirZ / len
+        let rx = -fz
+        let rz = fx
+
+        let stepX = fx * forward + rx * strafe
+        let stepZ = fz * forward + rz * strafe
+
+        let newCamX = min(max(cameraNode.position.x + stepX, roomMinX), roomMaxX)
+        let newCamY = min(max(cameraNode.position.y + vertical, roomMinY), roomMaxY)
+        let newCamZ = min(max(cameraNode.position.z + stepZ, roomMinZ), roomMaxZ)
+
+        let appliedX = newCamX - cameraNode.position.x
+        let appliedY = newCamY - cameraNode.position.y
+        let appliedZ = newCamZ - cameraNode.position.z
+
+        cameraNode.position = SCNVector3(newCamX, newCamY, newCamZ)
+        currentLookAt = SCNVector3(
+            currentLookAt.x + appliedX,
+            max(0.25, currentLookAt.y + appliedY),
+            currentLookAt.z + appliedZ
+        )
+        lookAtNode.position = currentLookAt
+        syncSphericalCoordinates(from: cameraNode.position, lookAt: currentLookAt)
+    }
+
     func applyZoomScale(_ scale: Float) {
         guard scale > 0.001 else { return }
         cameraNode.removeAction(forKey: moveActionKey)
@@ -125,17 +162,9 @@ final class ShowroomCameraController {
         updateCameraPositionFromOrbit()
     }
 
-    /// Rotation lente continue pour le fond 3D vivant du menu principal.
-    ///
-    /// Idempotent : SwiftUI peut appeler `updateUIView` (et donc cette
-    /// méthode) de très nombreuses fois par seconde pendant une animation
-    /// d'interface, sans qu'aucune nouvelle action SceneKit ne soit
-    /// recréée tant que l'orbite déjà en cours tourne à la même vitesse.
-    /// Cela évite de multiplier les actions et garde un mouvement de
-    /// caméra parfaitement fluide et continu.
+    /// Rotation lente continue pour le fond 3D vivant du menu principal (idempotente).
     func startIdleOrbit(speedRadPerSec: Float = 0.14) {
-        if activeIdleOrbitSpeed == speedRadPerSec,
-           cameraNode.action(forKey: orbitActionKey) != nil {
+        if activeIdleOrbitSpeed == speedRadPerSec {
             return
         }
         activeIdleOrbitSpeed = speedRadPerSec
@@ -151,7 +180,6 @@ final class ShowroomCameraController {
     }
 
     func stopIdleOrbit() {
-        guard activeIdleOrbitSpeed != nil else { return }
         cancelIdleOrbitTracking()
     }
 
@@ -172,9 +200,9 @@ final class ShowroomCameraController {
 
     private func updateCameraPositionFromOrbit() {
         let cosElev = cos(orbitElevation)
-        let x = currentLookAt.x + orbitRadius * cosElev * sin(orbitAzimuth)
-        let y = max(currentLookAt.y + orbitRadius * sin(orbitElevation), 0.32)
-        let z = currentLookAt.z + orbitRadius * cosElev * cos(orbitAzimuth)
+        let x = min(max(currentLookAt.x + orbitRadius * cosElev * sin(orbitAzimuth), roomMinX), roomMaxX)
+        let y = min(max(currentLookAt.y + orbitRadius * sin(orbitElevation), 0.35), roomMaxY)
+        let z = min(max(currentLookAt.z + orbitRadius * cosElev * cos(orbitAzimuth), roomMinZ), roomMaxZ)
 
         cameraNode.position = SCNVector3(x, y, z)
         lookAtNode.position = currentLookAt
